@@ -1,0 +1,1192 @@
+diff --git a/projects/clr/hipamd/src/hip_graph_internal.cpp b/projects/clr/hipamd/src/hip_graph_internal.cpp
+index aeb45896e0..01abc6a240 100644
+--- a/projects/clr/hipamd/src/hip_graph_internal.cpp
++++ b/projects/clr/hipamd/src/hip_graph_internal.cpp
+@@ -2,6 +2,8 @@
+  * Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+  *
+  * SPDX-License-Identifier: MIT
++ *
++ * Modified by PaoAI (2026-10-07, D1): EnqueueSegment offers each captured batch to the retained PM4 list path.
+  */
+ 
+ #include "hip_graph_internal.hpp"
+@@ -2691,6 +2693,22 @@ hipError_t GraphExecSegmented::EnqueueSegment(const Segment& segment, hip::Strea
+     }
+ 
+     if (!flatData->empty()) {
++      // Modified by PaoAI (D1): offer the batch to the retained PM4 list path first. Off unless PAOAI_PM4=1
++      // (one bool read at load); kNative = run AMD's batch below unchanged (reason counted in paoai_pm4_stats).
++      if (paoai::pm4::gListsOn) {
++        const auto* names = (packetBatch.disabledNodeCount == 0) ? &packetBatch.dispatchKernelNames
++                                                                 : &packetBatch.enabledKernelNames;
++        const paoai::pm4::Submit r = paoai::pm4::TrySubmit(
++            stream->vdev(), &packetBatch.paoaiList, *flatData, *flatHdrs, metaData, accumulate, attach_signal,
++            segment.id, batchIndex, names);
++        if (r == paoai::pm4::Submit::kFailed) {
++          return hipErrorUnknown;
++        }
++        if (r == paoai::pm4::Submit::kSubmitted) {
++          ++batchIndex;
++          return hipSuccess;
++        }
++      }
+       bool batchStatus = stream->vdev()->dispatchAqlPacketBatchFlat(
+           *flatData, *flatHdrs, accumulate, attach_signal, true, false, metaData);
+       if (!batchStatus) {
+diff --git a/projects/clr/hipamd/src/hip_graph_internal.hpp b/projects/clr/hipamd/src/hip_graph_internal.hpp
+index f1e2dd8b9a..45da68a441 100644
+--- a/projects/clr/hipamd/src/hip_graph_internal.hpp
++++ b/projects/clr/hipamd/src/hip_graph_internal.hpp
+@@ -2,6 +2,8 @@
+  * Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+  *
+  * SPDX-License-Identifier: MIT
++ *
++ * Modified by PaoAI (2026-10-07, D1): one PacketBatch member for the retained PM4 list path.
+  */
+ 
+ #pragma once
+@@ -23,6 +25,7 @@
+ #include "hip_mempool_impl.hpp"
+ #include "hip_vm.hpp"
+ #include "utils/nontemporal.hpp"
++#include "device/rocm/paoai_pm4list.hpp"  // Modified by PaoAI (D1): retained PM4 list path
+ 
+ typedef struct ihipExtKernelEvents {
+   hipEvent_t startEvent_;
+@@ -1244,6 +1247,9 @@ class GraphExecSegmented : public GraphExecBase {
+     // when every node packet in this batch is disabled, so the segment can still
+     // emit its completion signal instead of losing it. nullptr when unused.
+     uint8_t* fallbackBarrier = nullptr;
++    // Modified by PaoAI (D1): the retained PM4 list built from this batch (PAOAI_PM4=1 only; null otherwise).
++    // Freed with the graph exec, i.e. after its last launch completed.
++    std::shared_ptr<paoai::pm4::BatchList> paoaiList;
+     PacketBatch() {}
+     // O(1) enable/disable operations - just update state
+     void setEnabled(GraphNode* node, bool enabled);
+diff --git a/projects/clr/rocclr/cmake/ROCclrHSA.cmake b/projects/clr/rocclr/cmake/ROCclrHSA.cmake
+index 1014070b45..bcf0ca903f 100644
+--- a/projects/clr/rocclr/cmake/ROCclrHSA.cmake
++++ b/projects/clr/rocclr/cmake/ROCclrHSA.cmake
+@@ -115,6 +115,7 @@ target_sources(rocclr PRIVATE
+   ${ROCCLR_SRC_DIR}/device/rocm/rocsettings.cpp
+   ${ROCCLR_SRC_DIR}/device/rocm/rocsignal.cpp
+   ${ROCCLR_SRC_DIR}/device/rocm/rocvirtual.cpp
++  ${ROCCLR_SRC_DIR}/device/rocm/paoai_pm4list.cpp  # Modified by PaoAI (D1)
+   ${ROCCLR_SRC_DIR}/device/rocm/rocurilocator.cpp)
+ 
+ if(UNIX)
+diff --git a/projects/clr/rocclr/device/rocm/paoai_pm4_gfx11.hpp b/projects/clr/rocclr/device/rocm/paoai_pm4_gfx11.hpp
+new file mode 100644
+index 0000000000..8582e434f1
+--- /dev/null
++++ b/projects/clr/rocclr/device/rocm/paoai_pm4_gfx11.hpp
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 Kaden Schutt <kaden@hipfire.dev>
++//
++// Modified by PaoAI (2026-10-07): C++ port of the parts of Redline's GFX10/GFX11 PM4 command encoder that the
++// PaoAI D1 retained-list path needs. Sources (Redline, Apache License 2.0, https://github.com/Kaden-Schutt/redline,
++// upstream commit 98d3512):
++//   crates/redline-rocr/src/pm4_gfx10.rs  -> Packet3, CommandWriter (AppendAcquireSystem, AppendSafeWait,
++//                                            AppendWaitIdle, AppendStartStamp, AppendEndStamp, AppendDispatch,
++//                                            SetRegs register elision), HsaUserSgprs, KernelImage
++//   crates/redline-rocr/src/packet.rs     -> Pm4IbPacket (AMD vendor AQL packet carrying one INDIRECT_BUFFER;
++//                                            layout from AMD aqlprofile amd_aql_pm4_ib_packet.h)
++// Changes from the Rust original: C++ types; errors are an enum instead of Result; AppendDispatch takes the grid
++// and workgroup as plain arrays and performs LaunchGeometry::new's checks itself; the timestamp helpers are public
++// so a list can time each job. Words emitted are meant to be identical.
++// The Apache-2.0 LICENSE and Redline's NOTICE travel with every PaoAI build that contains this file.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <vector>
++
++namespace paoai {
++namespace pm4 {
++
++constexpr uint32_t kOpSetShReg = 0x76;
++constexpr uint32_t kOpDispatchDirect = 0x15;
++constexpr uint32_t kOpCopyData = 0x40;
++constexpr uint32_t kOpReleaseMem = 0x49;
++constexpr uint32_t kOpEventWrite = 0x46;
++constexpr uint32_t kOpAcquireMem = 0x58;
++constexpr uint32_t kOpIndirectBuffer = 0x3f;
++
++// GFX10/GFX11 SET_SH_REG offsets (legacy compute register map).
++constexpr uint32_t kComputeNumThreadX = 0x207;
++constexpr uint32_t kComputePgmLo = 0x20c;
++constexpr uint32_t kComputePgmRsrc1 = 0x212;
++constexpr uint32_t kComputeResourceLimits = 0x215;
++constexpr uint32_t kComputeTmpringSizeGfx10 = 0x218;
++constexpr uint32_t kComputePgmRsrc3Gfx10 = 0x228;
++constexpr uint32_t kComputeUserData0 = 0x240;
++
++constexpr uint32_t kLdsSizeMask = 0x00ff8000;
++constexpr uint32_t kLdsSizeShift = 15;
++constexpr uint32_t kLegacyLdsGranule = 512;
++
++// kernel_code_properties bits of the AMDHSA kernel descriptor.
++constexpr uint16_t kPropPrivateSegmentBuffer = 1u << 0;
++constexpr uint16_t kPropDispatchPtr = 1u << 1;
++constexpr uint16_t kPropQueuePtr = 1u << 2;
++constexpr uint16_t kPropKernargSegmentPtr = 1u << 3;
++constexpr uint16_t kPropDispatchId = 1u << 4;
++constexpr uint16_t kPropFlatScratchInit = 1u << 5;
++constexpr uint16_t kPropPrivateSegmentSize = 1u << 6;
++constexpr uint16_t kPropWave32 = 1u << 10;
++constexpr uint16_t kSupportedKernelProperties =
++    kPropPrivateSegmentBuffer | kPropKernargSegmentPtr | kPropWave32;
++
++constexpr uint32_t kMaxIndirectBufferDwords = 0x000fffff;
++constexpr uint32_t kInitiatorComputeStartOrder = 0x0000000du;  // bits 0, 2, 3 of COMPUTE_DISPATCH_INITIATOR
++constexpr uint32_t kZeroRegister = 0;
++
++inline uint32_t Packet3(uint32_t opcode, uint32_t body_dwords, bool compute) {
++  return (3u << 30) | ((body_dwords - 1u) << 16) | (opcode << 8) | (compute ? (1u << 1) : 0u);
++}
++
++enum class BuildError : int {
++  kNone = 0,
++  kScratchUnsupported,
++  kGroupSegmentOverflow,
++  kGroupSegmentTooLarge,
++  kInvalidCodeEntry,
++  kTooManyUserSgprs,
++  kZeroDimension,
++  kWorkgroupExceedsGrid,
++  kInactiveDimensionNotOne,
++  kPartialWorkgroupUnsupported,
++  kUnsupportedKernelProperties,
++  kNullKernarg,
++  kInvalidIndirectBufferAddress,
++  kInvalidIndirectBufferSize,
++};
++
++inline const char* BuildErrorName(BuildError e) {
++  switch (e) {
++    case BuildError::kNone: return "none";
++    case BuildError::kScratchUnsupported: return "scratch";
++    case BuildError::kGroupSegmentOverflow: return "lds_overflow";
++    case BuildError::kGroupSegmentTooLarge: return "lds_too_large";
++    case BuildError::kInvalidCodeEntry: return "code_entry";
++    case BuildError::kTooManyUserSgprs: return "user_sgprs";
++    case BuildError::kZeroDimension: return "zero_dim";
++    case BuildError::kWorkgroupExceedsGrid: return "wg_exceeds_grid";
++    case BuildError::kInactiveDimensionNotOne: return "inactive_dim";
++    case BuildError::kPartialWorkgroupUnsupported: return "partial_wg";
++    case BuildError::kUnsupportedKernelProperties: return "kernel_props";
++    case BuildError::kNullKernarg: return "null_kernarg";
++    case BuildError::kInvalidIndirectBufferAddress: return "ib_address";
++    case BuildError::kInvalidIndirectBufferSize: return "ib_size";
++  }
++  return "unknown";
++}
++
++// Loader-resolved program state for one kernel (Redline: Gfx10KernelImage).
++struct KernelImage {
++  uint64_t code_entry = 0;
++  uint32_t compute_pgm_rsrc1 = 0;
++  uint32_t compute_pgm_rsrc2 = 0;
++  uint32_t compute_pgm_rsrc3 = 0;
++  uint32_t group_segment_size = 0;
++  uint32_t private_segment_size = 0;
++  bool dynamic_callstack = false;
++  bool wave32 = false;
++  uint16_t kernel_code_properties = 0;
++};
++
++// Redline: hsa_user_sgprs. Writes at most 16 values to |out|; returns the count in |count|.
++inline BuildError HsaUserSgprs(uint16_t kernel_code_properties, uint64_t kernarg_address, uint32_t out[16],
++                               size_t* count) {
++  *count = 0;
++  const uint16_t unsupported = kernel_code_properties & static_cast<uint16_t>(~kSupportedKernelProperties);
++  if (unsupported != 0) {
++    return BuildError::kUnsupportedKernelProperties;
++  }
++  size_t n = 0;
++  if (kernel_code_properties & kPropPrivateSegmentBuffer) {
++    out[n++] = 0;
++    out[n++] = 0;
++    out[n++] = 0;
++    out[n++] = 0;
++  }
++  if (kernel_code_properties & kPropKernargSegmentPtr) {
++    if (kernarg_address == 0) {
++      return BuildError::kNullKernarg;
++    }
++    out[n++] = static_cast<uint32_t>(kernarg_address);
++    out[n++] = static_cast<uint32_t>(kernarg_address >> 32);
++  }
++  *count = n;
++  return BuildError::kNone;
++}
++
++// Redline: LaunchGeometry::new (grid in work-items, workgroup in work-items per axis).
++inline BuildError CheckGeometry(const uint32_t grid_workitems[3], const uint16_t workgroup[3]) {
++  for (int axis = 0; axis < 3; ++axis) {
++    if (grid_workitems[axis] == 0 || workgroup[axis] == 0) return BuildError::kZeroDimension;
++    if (static_cast<uint32_t>(workgroup[axis]) > grid_workitems[axis]) return BuildError::kWorkgroupExceedsGrid;
++  }
++  int dimensions = 1;
++  if (grid_workitems[2] != 1 || workgroup[2] != 1) {
++    dimensions = 3;
++  } else if (grid_workitems[1] != 1 || workgroup[1] != 1) {
++    dimensions = 2;
++  }
++  if (dimensions < 3 && (grid_workitems[2] != 1 || workgroup[2] != 1)) return BuildError::kInactiveDimensionNotOne;
++  if (dimensions < 2 && (grid_workitems[1] != 1 || workgroup[1] != 1)) return BuildError::kInactiveDimensionNotOne;
++  return BuildError::kNone;
++}
++
++// Retained GFX10/GFX11 PM4 words for one vendor-AQL indirect buffer (Redline: Gfx10Pm4CommandBuffer).
++class CommandWriter {
++ public:
++  // stateful = Redline's new_stateful(): repeated register values inside this stream are elided; the first value
++  // of every register is always emitted.
++  // redline_tmpring = also write COMPUTE_TMPRING_SIZE = 0 before each dispatch, as Redline does on its own queue. PaoAI leaves it off:
++  // our lists run on clr's queue, shared with AQL dispatches that use scratch, and the CP keeps that register per queue — a 0 left
++  // behind by a list made the next AQL scratch dispatch wait forever (gfx1151 shared-queue verification). Our list jobs never use scratch
++  // (scratch kernels stay on AMD's path), so they do not need the register. Modified by PaoAI.
++  explicit CommandWriter(bool stateful, bool redline_tmpring = false) : stateful_(stateful), redline_tmpring_(redline_tmpring) {}
++
++  // Invalidate agent caches at the ROCr/AQL-to-PM4 ownership boundary (ROCr's gfx10+ ACQUIRE_MEM shape).
++  void AppendAcquireSystem() {  // Redline: acquire_system
++    const uint32_t w[8] = {Packet3(kOpAcquireMem, 7, false),
++                           0,
++                           0xffffffffu,
++                           0xff,
++                           0,
++                           0,
++                           4,
++                           (1u << 16) | (1u << 15) | (1u << 14) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6) |
++                               (1u << 5) | (1u << 4) | 1u};
++    dw_.insert(dw_.end(), w, w + 8);
++  }
++
++  // Same-agent shader-write to shader-read/write boundary for an unknown or scalar-reading consumer.
++  void AppendSafeWait() {  // Redline: dependency_rmw_same_agent
++    AppendWaitIdle();
++    EmitCacheAcquire(0x00380);
++  }
++
++  // Wait for all earlier compute waves.
++  void AppendWaitIdle() {  // Redline: wait_compute_idle
++    dw_.push_back(Packet3(kOpEventWrite, 1, false));
++    dw_.push_back(0x407);  // CS_PARTIAL_FLUSH, event-index 4.
++  }
++
++  // GPU clock -> memory (64-bit) when the CP reaches this point (Redline: copy_gpu_timestamp).
++  void AppendStartStamp(uint64_t address) {
++    const uint32_t kCopyDataTimestampToMemory64 = 9u | (5u << 8) | (1u << 16) | (1u << 20);
++    const uint32_t w[6] = {Packet3(kOpCopyData, 5, false), kCopyDataTimestampToMemory64, 0, 0,
++                           static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
++    dw_.insert(dw_.end(), w, w + 6);
++  }
++
++  // Bottom-of-pipe GPU clock -> memory after earlier work drains (Redline: release_gpu_timestamp).
++  void AppendEndStamp(uint64_t address) {
++    const uint32_t kBottomOfPipeTsEvent = 40u | (5u << 8);
++    const uint32_t kTimestampAfterWriteConfirm = (3u << 24) | (3u << 29);
++    const uint32_t w[8] = {Packet3(kOpReleaseMem, 7, false),
++                           kBottomOfPipeTsEvent,
++                           kTimestampAfterWriteConfirm,
++                           static_cast<uint32_t>(address),
++                           static_cast<uint32_t>(address >> 32),
++                           0,
++                           0,
++                           0};
++    dw_.insert(dw_.end(), w, w + 8);
++  }
++
++  // Append one GFX10/GFX11 dispatch using work-group counts (Redline: LaunchGeometry::new + dispatch_image).
++  // On any error nothing is appended.
++  BuildError AppendDispatch(const KernelImage& image, const uint32_t grid_workitems[3], const uint16_t workgroup[3],
++                           uint32_t dynamic_group_bytes, const uint32_t* user_sgprs, size_t n_user_sgprs) {
++    const BuildError geometry = CheckGeometry(grid_workitems, workgroup);
++    if (geometry != BuildError::kNone) return geometry;
++
++    // dispatch_image
++    if (image.private_segment_size != 0 || image.dynamic_callstack) return BuildError::kScratchUnsupported;
++    const uint64_t total_group_bytes =
++        static_cast<uint64_t>(image.group_segment_size) + static_cast<uint64_t>(dynamic_group_bytes);
++    if (total_group_bytes > 0xffffffffull) return BuildError::kGroupSegmentOverflow;
++    const uint32_t lds_blocks =
++        static_cast<uint32_t>((total_group_bytes + kLegacyLdsGranule - 1) / kLegacyLdsGranule);
++    if (lds_blocks > (kLdsSizeMask >> kLdsSizeShift)) return BuildError::kGroupSegmentTooLarge;
++    const uint32_t rsrc2 = (image.compute_pgm_rsrc2 & ~kLdsSizeMask) | (lds_blocks << kLdsSizeShift);
++    if (image.code_entry == 0 || (image.code_entry & 0xff) != 0) return BuildError::kInvalidCodeEntry;
++    if (n_user_sgprs > 16) return BuildError::kTooManyUserSgprs;
++    uint32_t workgroups[3];
++    for (int axis = 0; axis < 3; ++axis) {
++      const uint32_t wg = static_cast<uint32_t>(workgroup[axis]);
++      if (grid_workitems[axis] % wg != 0) return BuildError::kPartialWorkgroupUnsupported;
++      workgroups[axis] = grid_workitems[axis] / wg;
++    }
++
++    const uint32_t pgm[2] = {static_cast<uint32_t>(image.code_entry >> 8),
++                             static_cast<uint32_t>(image.code_entry >> 40)};
++    SetRegs(kComputePgmLo, pgm, 2);
++    const uint32_t rsrc12[2] = {image.compute_pgm_rsrc1, rsrc2};
++    SetRegs(kComputePgmRsrc1, rsrc12, 2);
++    SetRegs(kComputePgmRsrc3Gfx10, &image.compute_pgm_rsrc3, 1);
++    if (redline_tmpring_) SetRegs(kComputeTmpringSizeGfx10, &kZeroRegister, 1);
++    const uint32_t threads[3] = {workgroup[0], workgroup[1], workgroup[2]};
++    SetRegs(kComputeNumThreadX, threads, 3);
++    SetRegs(kComputeResourceLimits, &kZeroRegister, 1);
++    if (n_user_sgprs > 0) {
++      SetRegs(kComputeUserData0, user_sgprs, n_user_sgprs);
++    }
++
++    const uint32_t wave_mode = image.wave32 ? (1u << 15) : 0u;
++    // COMPUTE_SHADER_EN (bit 0) | FORCE_START_AT_000 (bit 2) | ORDER_MODE (bit 3), plus W32 (bit 15).
++    const uint32_t dispatch_initiator = kInitiatorComputeStartOrder | wave_mode;
++    dw_.push_back(Packet3(kOpDispatchDirect, 4, true));
++    dw_.push_back(workgroups[0]);
++    dw_.push_back(workgroups[1]);
++    dw_.push_back(workgroups[2]);
++    dw_.push_back(dispatch_initiator);
++    return BuildError::kNone;
++  }
++
++  const std::vector<uint32_t>& words() const { return this->dw_; }
++  size_t size_dwords() const { return dw_.size(); }
++
++ private:
++  void EmitCacheAcquire(uint32_t gcr_cntl) {
++    const uint32_t w[8] = {Packet3(kOpAcquireMem, 7, false), 0, 0xffffffffu, 0x00ffffff, 0, 0, 10, gcr_cntl};
++    dw_.insert(dw_.end(), w, w + 8);
++  }
++
++  void SetRegs(uint32_t first, const uint32_t* values, size_t count) {
++    if (!stateful_) {
++      EmitRegWrite(first, values, count);
++      return;
++    }
++    // Emit only the runs of registers whose value changed, as separate SET_SH_REG packets.
++    size_t i = 0;
++    while (i < count) {
++      while (i < count) {
++        auto it = registers_.find(first + static_cast<uint32_t>(i));
++        if (it != registers_.end() && it->second == values[i]) {
++          ++i;
++          continue;
++        }
++        break;
++      }
++      if (i >= count) break;
++      const size_t run_first = i;
++      while (i < count) {
++        auto it = registers_.find(first + static_cast<uint32_t>(i));
++        if (it != registers_.end() && it->second == values[i]) break;
++        registers_[first + static_cast<uint32_t>(i)] = values[i];
++        ++i;
++      }
++      EmitRegWrite(first + static_cast<uint32_t>(run_first), values + run_first, i - run_first);
++    }
++  }
++
++  void EmitRegWrite(uint32_t first, const uint32_t* values, size_t count) {
++    dw_.push_back(Packet3(kOpSetShReg, 1u + static_cast<uint32_t>(count), true));
++    dw_.push_back(first);
++    dw_.insert(dw_.end(), values, values + count);
++  }
++
++  bool stateful_;
++  bool redline_tmpring_;
++  std::map<uint32_t, uint32_t> registers_;
++  std::vector<uint32_t> dw_;  // the PM4 dwords written so far
++};
++
++// AMD's vendor-specific AQL packet carrying one PM4 INDIRECT_BUFFER (Redline: PacketImage::pm4_indirect_buffer).
++// |out| receives the 64 packet bytes; |header_word| the AQL header (low 16) + AMD vendor format (high 16).
++inline BuildError Pm4IbPacket(uint64_t address, uint32_t dwords, uint64_t completion_signal, uint8_t out[64],
++                              uint32_t* header_word) {
++  if (address == 0 || (address & 3u) != 0) return BuildError::kInvalidIndirectBufferAddress;
++  if (dwords == 0 || dwords > kMaxIndirectBufferDwords) return BuildError::kInvalidIndirectBufferSize;
++  const uint32_t kIbValid = 1u << 23;
++  const uint32_t kIbTemporalLu = 3u << 28;
++  const uint32_t pm4_header = (3u << 30) | (2u << 16) | (kOpIndirectBuffer << 8);
++  const uint16_t aql_header = static_cast<uint16_t>(1u << 8);  // vendor-specific type 0 + barrier bit
++  const uint16_t format = 1;                                    // AMD_AQL_FORMAT_PM4_IB
++  const uint32_t lo = static_cast<uint32_t>(address) & 0xfffffffcu;
++  const uint32_t hi = static_cast<uint32_t>(address >> 32);
++  const uint32_t size = dwords | kIbValid | kIbTemporalLu;
++  const uint32_t remain = 10;
++  std::memset(out, 0, 64);
++  std::memcpy(out + 0, &aql_header, 2);
++  std::memcpy(out + 2, &format, 2);
++  std::memcpy(out + 4, &pm4_header, 4);
++  std::memcpy(out + 8, &lo, 4);
++  std::memcpy(out + 12, &hi, 4);
++  std::memcpy(out + 16, &size, 4);
++  std::memcpy(out + 20, &remain, 4);
++  std::memcpy(out + 56, &completion_signal, 8);
++  *header_word = static_cast<uint32_t>(aql_header) | (1u << 16);
++  return BuildError::kNone;
++}
++
++}  // namespace pm4
++}  // namespace paoai
+diff --git a/projects/clr/rocclr/device/rocm/paoai_pm4list.cpp b/projects/clr/rocclr/device/rocm/paoai_pm4list.cpp
+new file mode 100644
+index 0000000000..0b1177aa81
+--- /dev/null
++++ b/projects/clr/rocclr/device/rocm/paoai_pm4list.cpp
+@@ -0,0 +1,395 @@
++// Copyright (c) 2026 PaoAI. PaoAI D1 runtime (SPDX-License-Identifier: MIT).
++//
++// paoai_pm4list.cpp — clr glue of the D1 retained-list path (P1 switch, P2 build, P3 submit, P4 lifetime, P5 memory,
++// P6 fallback, P7 stopwatch, P8 stats). Pure logic: paoai_pm4list_core.hpp.
++// AMD functions used as they are (MIT): roc::Device::hostAlloc / hostFree (kernarg pool + EXECUTABLE flag, GPU access),
++// roc::Device::loaderQueryHostAddress (host copy of a kernel descriptor), VirtualDevice::dispatchAqlPacketBatchFlat
++// (slot reservation, fences, metadata ring, completion signal, doorbell, queue tracking — unchanged).
++#include "device/rocm/paoai_pm4list.hpp"
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++
++#include "device/device.hpp"
++#include "device/rocm/paoai_pm4list_core.hpp"
++#include "device/rocm/rocdevice.hpp"
++#include "platform/activity.hpp"
++#include "platform/command.hpp"
++#include "utils/debug.hpp"
++
++namespace paoai {
++namespace pm4 {
++
++namespace {
++bool EnvIs1(const char* name) {
++  const char* v = std::getenv(name);
++  return v != nullptr && std::strcmp(v, "1") == 0;
++}
++}  // namespace
++
++// P1: read once when libamdhip64 is loaded.
++const bool gListsOn = EnvIs1("PAOAI_PM4") || EnvIs1("PAOAI_PM4_TRACE");
++
++namespace {
++
++const bool kTrace = EnvIs1("PAOAI_PM4_TRACE");
++const bool kDebug = EnvIs1("PAOAI_PM4_DEBUG");
++constexpr int kMaxBuilds = 8;  // per batch; after that the batch stays on AMD's path (bounded memory)
++constexpr size_t kPage = 4096;
++
++size_t RoundUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
++
++// P8: one line at exit.
++struct Stats {
++  std::atomic<uint64_t> lists{0};
++  std::atomic<uint64_t> build_ns_sum{0};
++  std::atomic<uint64_t> build_ns_max{0};
++  std::atomic<uint64_t> launches_list{0};
++  std::atomic<uint64_t> launches_native{0};
++  std::atomic<uint64_t> trace_rows{0};
++  std::atomic<uint64_t> trace_timeouts{0};
++  std::atomic<uint64_t> fallback[static_cast<int>(Fallback::kCount)];
++
++  Stats() {
++    for (auto& f : fallback) f.store(0);
++  }
++  ~Stats() {
++    if (gListsOn) Print();
++  }
++  void Print() {
++    const uint64_t n = lists.load();
++    std::string fb;
++    for (int i = 1; i < static_cast<int>(Fallback::kCount); ++i) {
++      const uint64_t c = fallback[i].load();
++      if (c == 0) continue;
++      if (!fb.empty()) fb += ",";
++      fb += std::string(FallbackName(static_cast<Fallback>(i))) + ":" + std::to_string(c);
++    }
++    if (fb.empty()) fb = "none";
++    std::fprintf(stderr, "paoai_pm4_stats: lists=%" PRIu64 " build_us_mean=%.1f build_us_max=%.1f launches_list=%" PRIu64
++                 " launches_native=%" PRIu64 " fallback=%s",
++                 n, n ? build_ns_sum.load() / 1000.0 / n : 0.0, build_ns_max.load() / 1000.0, launches_list.load(),
++                 launches_native.load(), fb.c_str());
++    if (kTrace) {
++      std::fprintf(stderr, " trace_rows=%" PRIu64 " trace_timeouts=%" PRIu64, trace_rows.load(), trace_timeouts.load());
++    }
++    std::fprintf(stderr, "\n");
++    std::fflush(stderr);
++  }
++};
++Stats gStats;
++
++std::atomic<uint64_t> gLaunch{0};
++std::mutex gTraceMu;
++FILE* gTraceFile = nullptr;
++std::atomic<bool> gTraceDead{false};
++
++struct TraceCursor {
++  uint64_t launch = 0;
++  uint64_t next_job = 0;
++  uint64_t last_end_ns = 0;
++};
++thread_local TraceCursor tCursor;
++
++// FR-D-10: any sign of a profiler / dispatch tracer / packet logger -> AMD's batches, so every job stays visible.
++bool ToolLoaded() {
++  static const bool loaded = [] {
++    if (std::getenv("ROCP_TOOL_LIBRARIES") != nullptr || std::getenv("ROCPROFILER_LIBRARY_CTOR") != nullptr) return true;
++    void* h = dlopen("librocprofiler-sdk.so.1", RTLD_NOW | RTLD_NOLOAD);
++    if (h != nullptr) {
++      dlclose(h);
++      return true;
++    }
++    return false;
++  }();
++  return loaded;
++}
++
++bool ProfilerActive(amd::AccumulateCommand* cmd) {
++  if (ToolLoaded()) return true;
++  if (cmd->profilingInfo().enabled_ && !cmd->getPktCapturingState()) return true;  // same rule as profilingBegin
++  if (amd::activity_prof::IsEnabled(OP_ID_DISPATCH)) return true;
++  return IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN2) || IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_AQL);
++}
++
++bool ReadDescriptor(uint64_t kernel_object, uint8_t out[64]) {
++  const void* host = nullptr;
++  if (amd::roc::Device::loaderQueryHostAddress(reinterpret_cast<const void*>(kernel_object), &host) !=
++          HSA_STATUS_SUCCESS ||
++      host == nullptr) {
++    return false;
++  }
++  std::memcpy(out, host, 64);
++  return true;
++}
++
++uint64_t TicksToNs(uint64_t ticks, uint64_t freq) {
++  if (freq == 0) return ticks;
++  return ticks / freq * 1000000000ull + (ticks % freq) * 1000000000ull / freq;
++}
++
++std::string CsvName(const std::string* name, uint64_t kernel_object) {
++  std::string s;
++  if (name != nullptr && !name->empty()) {
++    s = *name;
++  } else {
++    char b[32];
++    std::snprintf(b, sizeof(b), "ko_%" PRIx64, kernel_object);
++    s = b;
++  }
++  std::string q = "\"";
++  for (char c : s) q += (c == '"') ? '\'' : c;
++  return q + "\"";
++}
++
++}  // namespace
++
++class BatchList {
++ public:
++  explicit BatchList(amd::roc::Device* dev) : dev_(dev) {}
++  ~BatchList() {  // runs with the graph exec, after its last launch completed (clr's launch retain / OnLaunchComplete)
++    Free(buffer, buffer_bytes);
++    Free(ts, ts_bytes);
++    for (auto& r : retired) Free(r.first, r.second);
++  }
++  void Free(void* p, size_t n) {
++    if (p != nullptr) dev_->hostFree(p, n);
++  }
++
++  std::mutex mu;
++  amd::roc::Device* dev_;
++  bool snap_valid = false;
++  std::vector<uint8_t> snap_bytes;
++  std::vector<uint32_t> snap_hdrs;
++  Fallback cached = Fallback::kNone;  // why this content cannot be a list; kNone = the list below is ready
++  std::string cached_detail;
++  void* buffer = nullptr;
++  size_t buffer_bytes = 0;
++  uint32_t list_dwords = 0;
++  std::vector<std::pair<void*, size_t>> retired;  // older lists of this batch: kept until the graph exec is freed
++  int builds = 0;
++  bool churned = false;
++  // P7 stopwatch
++  uint64_t* ts = nullptr;
++  size_t ts_bytes = 0;
++  std::vector<uint64_t> job_kernel_objects;
++  std::vector<std::string> job_names;
++  uint64_t ts_freq = 0;
++  // reused one-packet batch
++  amd::AlignedVector64<uint8_t> one_flat = amd::AlignedVector64<uint8_t>(kAqlPacketBytes);
++  std::vector<uint32_t> one_hdr = std::vector<uint32_t>(1);
++  std::vector<uint8_t> one_meta;
++  Fallback last_logged = Fallback::kCount;
++};
++
++namespace {
++
++Submit Native(Fallback f, BatchList* bl, int seg, size_t batch, size_t n, const std::string& detail) {
++  gStats.fallback[static_cast<int>(f)].fetch_add(1, std::memory_order_relaxed);
++  gStats.launches_native.fetch_add(1, std::memory_order_relaxed);
++  if (kDebug && (bl == nullptr || bl->last_logged != f)) {
++    if (bl != nullptr) bl->last_logged = f;
++    std::fprintf(stderr, "paoai_pm4: native seg=%d batch=%zu packets=%zu reason=%s detail=%s\n", seg, batch, n,
++                 FallbackName(f), detail.c_str());
++  }
++  return Submit::kNative;
++}
++
++void CollectTrace(BatchList& bl, int segment_id) {
++  if (gTraceDead.load()) return;
++  const size_t jobs = bl.job_kernel_objects.size();
++  volatile uint64_t* ts = bl.ts;
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
++  while (ts[2 * (jobs - 1) + 1] == 0) {
++    if (std::chrono::steady_clock::now() > deadline) {
++      gStats.trace_timeouts.fetch_add(1);
++      gTraceDead.store(true);
++      std::fprintf(stderr, "paoai_pm4: stopwatch timeout (no end stamp after 30 s); stopwatch off for this process\n");
++      return;
++    }
++    std::this_thread::yield();
++  }
++  std::lock_guard<std::mutex> lock(gTraceMu);
++  if (gTraceFile == nullptr) {
++    const char* dir = std::getenv("PAOAI_PM4_TRACE_DIR");
++    const std::string path = std::string(dir ? dir : ".") + "/pm4trace-" + std::to_string(getpid()) + ".csv";
++    gTraceFile = std::fopen(path.c_str(), "w");
++    if (gTraceFile == nullptr) {
++      gTraceDead.store(true);
++      std::fprintf(stderr, "paoai_pm4: cannot open %s; stopwatch off\n", path.c_str());
++      return;
++    }
++    std::fprintf(gTraceFile, "# paoai_pm4 stopwatch pid=%d timestamp_frequency_hz=%" PRIu64 "\n", getpid(), bl.ts_freq);
++    std::fprintf(gTraceFile, "launch,segment,job,kernel,start_ns,end_ns,gap_ns\n");
++  }
++  TraceCursor& cur = tCursor;
++  for (size_t j = 0; j < jobs; ++j) {
++    const uint64_t s = TicksToNs(ts[2 * j], bl.ts_freq);
++    const uint64_t e = TicksToNs(ts[2 * j + 1], bl.ts_freq);
++    const int64_t gap = cur.next_job == 0 ? 0 : static_cast<int64_t>(s) - static_cast<int64_t>(cur.last_end_ns);
++    std::fprintf(gTraceFile, "%" PRIu64 ",%d,%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%" PRId64 "\n", cur.launch, segment_id,
++                 cur.next_job, bl.job_names[j].c_str(), s, e, gap);
++    cur.last_end_ns = e;
++    ++cur.next_job;
++  }
++  std::fflush(gTraceFile);
++  gStats.trace_rows.fetch_add(jobs);
++}
++
++// Build (or rebuild) the list for the batch content now in |flat| / |headers|. Leaves bl.cached = kNone and a ready list, or
++// bl.cached = the reason it cannot be one.
++void Build(BatchList& bl, const uint8_t* flat, const uint32_t* headers, size_t n,
++           const std::vector<const std::string*>* names) {
++  const auto t0 = std::chrono::steady_clock::now();
++  std::unordered_map<uint64_t, std::array<uint8_t, 64>> descriptors;  // per build only (code objects can be unloaded)
++  auto reader = [&descriptors](uint64_t kernel_object, uint8_t out[64]) -> bool {
++    auto it = descriptors.find(kernel_object);
++    if (it == descriptors.end()) {
++      std::array<uint8_t, 64> kd;
++      if (!ReadDescriptor(kernel_object, kd.data())) return false;
++      it = descriptors.emplace(kernel_object, kd).first;
++    }
++    std::memcpy(out, it->second.data(), 64);
++    return true;
++  };
++  PlanResult plan = PlanBatch(flat, headers, n, reader);
++  Snapshot(flat, headers, n, &bl.snap_bytes, &bl.snap_hdrs);
++  bl.snap_valid = true;
++  bl.cached = plan.reason;
++  bl.cached_detail = plan.detail;
++  if (plan.reason != Fallback::kNone) return;
++  if (bl.builds >= kMaxBuilds) {
++    bl.churned = true;
++    bl.cached = Fallback::kChurn;
++    return;
++  }
++  uint64_t* ts = nullptr;
++  size_t ts_bytes = 0;
++  if (kTrace) {
++    ts_bytes = RoundUp(16 * plan.jobs.size(), kPage);
++    ts = static_cast<uint64_t*>(bl.dev_->hostAlloc(ts_bytes, kPage, amd::Device::kKernArg));
++    if (ts == nullptr) {
++      bl.cached = Fallback::kAlloc;
++      return;
++    }
++  }
++  std::vector<uint32_t> list_words;
++  const PlanResult composed = ComposeList(plan.jobs, reinterpret_cast<uint64_t>(ts), &list_words);
++  if (composed.reason != Fallback::kNone) {
++    bl.Free(ts, ts_bytes);
++    bl.cached = composed.reason;
++    bl.cached_detail = composed.detail;
++    return;
++  }
++  const size_t bytes = RoundUp(list_words.size() * sizeof(uint32_t), kPage);
++  void* buffer = bl.dev_->hostAlloc(bytes, kPage, amd::Device::kKernArg);  // kernarg pool, EXECUTABLE flag, GPU access
++  if (buffer == nullptr || (reinterpret_cast<uintptr_t>(buffer) & (kPage - 1)) != 0) {
++    bl.Free(buffer, bytes);
++    bl.Free(ts, ts_bytes);
++    bl.cached = Fallback::kAlloc;
++    return;
++  }
++  std::memcpy(buffer, list_words.data(), list_words.size() * sizeof(uint32_t));
++  if (bl.buffer != nullptr) bl.retired.emplace_back(bl.buffer, bl.buffer_bytes);
++  if (bl.ts != nullptr) bl.retired.emplace_back(bl.ts, bl.ts_bytes);
++  bl.buffer = buffer;
++  bl.buffer_bytes = bytes;
++  bl.list_dwords = static_cast<uint32_t>(list_words.size());
++  bl.ts = ts;
++  bl.ts_bytes = ts_bytes;
++  bl.job_kernel_objects.clear();
++  bl.job_names.clear();
++  if (kTrace) {
++    for (const Job& j : plan.jobs) {
++      const std::string* nm =
++          (names != nullptr && names->size() == n) ? (*names)[j.packet_index] : nullptr;
++      bl.job_kernel_objects.push_back(j.kernel_object);
++      bl.job_names.push_back(CsvName(nm, j.kernel_object));
++    }
++    uint64_t freq = 0;
++    amd::roc::Hsa::agent_get_info(bl.dev_->getBackendDevice(),
++                                  static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_TIMESTAMP_FREQUENCY), &freq);
++    bl.ts_freq = freq;
++  }
++  ++bl.builds;
++  const uint64_t ns = static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++  gStats.lists.fetch_add(1, std::memory_order_relaxed);
++  gStats.build_ns_sum.fetch_add(ns, std::memory_order_relaxed);
++  uint64_t prev = gStats.build_ns_max.load(std::memory_order_relaxed);
++  while (ns > prev && !gStats.build_ns_max.compare_exchange_weak(prev, ns)) {
++  }
++  if (kDebug) {
++    std::fprintf(stderr, "paoai_pm4: built list jobs=%zu dwords=%u build_us=%.1f builds=%d\n", plan.jobs.size(),
++                 bl.list_dwords, ns / 1000.0, bl.builds);
++  }
++}
++
++}  // namespace
++
++Submit TrySubmit(amd::device::VirtualDevice* vdev, std::shared_ptr<BatchList>* slot,
++                 const amd::AlignedVector64<uint8_t>& flat, const std::vector<uint32_t>& headers,
++                 const std::vector<uint8_t>* metadata, amd::AccumulateCommand* cmd, bool attach_signal,
++                 int segment_id, size_t batch_index, const std::vector<const std::string*>* names) {
++  const size_t n = headers.size();
++  if (kTrace && batch_index == 0) {
++    tCursor.launch = gLaunch.fetch_add(1) + 1;
++    tCursor.next_job = 0;
++    tCursor.last_end_ns = 0;
++  }
++  if (n == 0 || flat.size() != n * kAqlPacketBytes || cmd == nullptr) {
++    return Native(Fallback::kPacketType, nullptr, segment_id, batch_index, n, "shape");
++  }
++  if (ProfilerActive(cmd)) return Native(Fallback::kProfiler, nullptr, segment_id, batch_index, n, "");
++  if (!*slot) {
++    auto* dev = static_cast<amd::roc::Device*>(const_cast<amd::Device*>(&vdev->device()));
++    *slot = std::make_shared<BatchList>(dev);
++  }
++  BatchList& bl = **slot;
++  std::lock_guard<std::mutex> lock(bl.mu);
++  if (bl.churned) return Native(Fallback::kChurn, &bl, segment_id, batch_index, n, "");
++  const Fallback signals = LaunchSignalCheck(flat.data(), headers.data(), n);
++  if (signals != Fallback::kNone) return Native(signals, &bl, segment_id, batch_index, n, "");
++  if (!bl.snap_valid || !SameAsSnapshot(flat.data(), headers.data(), n, bl.snap_bytes, bl.snap_hdrs)) {
++    Build(bl, flat.data(), headers.data(), n, names);  // FR-D-9: any content change -> rebuilt before this submit
++  }
++  if (bl.cached != Fallback::kNone) return Native(bl.cached, &bl, segment_id, batch_index, n, bl.cached_detail);
++
++  const uint64_t last_signal = Load<uint64_t>(flat.data() + (n - 1) * kAqlPacketBytes, kCompletionSignalOffset);
++  if (ListPacket(reinterpret_cast<uint64_t>(bl.buffer), bl.list_dwords, headers.data(), n, last_signal, bl.one_flat.data(),
++                 &bl.one_hdr[0]) != BuildError::kNone) {
++    return Native(Fallback::kEncoder, &bl, segment_id, batch_index, n, "packet");
++  }
++  const std::vector<uint8_t>* meta = nullptr;
++  if (metadata != nullptr && !metadata->empty()) {
++    // One metadata-prefetch slot published as INVALID (four 64-byte headers, low byte = packet type), the way clr
++    // publishes barrier slots (PacketBatch::invalidateMetadataSlot); the CP prefetcher skips it.
++    static_assert(sizeof(hsa_amd_metadata_kernel_dispatch_packet_t) == 256, "metadata slot = 4 x 64-byte headers");
++    bl.one_meta.assign(sizeof(hsa_amd_metadata_kernel_dispatch_packet_t), 0);
++    const uint32_t invalid = kAqlTypeInvalid;
++    for (size_t h = 0; h < 4; ++h) std::memcpy(bl.one_meta.data() + 64 * h, &invalid, sizeof(invalid));
++    meta = &bl.one_meta;
++  }
++  if (kTrace) std::memset(bl.ts, 0, bl.ts_bytes);
++  if (!vdev->dispatchAqlPacketBatchFlat(bl.one_flat, bl.one_hdr, cmd, attach_signal, /*pre_patched=*/true,
++                                        /*blocking=*/false, meta)) {
++    return Submit::kFailed;
++  }
++  gStats.launches_list.fetch_add(1, std::memory_order_relaxed);
++  if (kTrace) CollectTrace(bl, segment_id);
++  return Submit::kSubmitted;
++}
++
++}  // namespace pm4
++}  // namespace paoai
+diff --git a/projects/clr/rocclr/device/rocm/paoai_pm4list.hpp b/projects/clr/rocclr/device/rocm/paoai_pm4list.hpp
+new file mode 100644
+index 0000000000..fccdb237bf
+--- /dev/null
++++ b/projects/clr/rocclr/device/rocm/paoai_pm4list.hpp
+@@ -0,0 +1,43 @@
++// Copyright (c) 2026 PaoAI. PaoAI D1 runtime (SPDX-License-Identifier: MIT).
++//
++// paoai_pm4list.hpp — the D1 retained-list path's interface for hipamd (hip_graph_internal.cpp EnqueueSegment).
++// Off unless PAOAI_PM4=1 (or PAOAI_PM4_TRACE=1). When off, the hook is one branch on a bool read once at library load and
++// clr runs exactly AMD's code (FR-D-4). When on, each captured graph batch is offered to TrySubmit first: it either sends the
++// batch as ONE vendor AQL packet pointing at a retained PM4 list (kSubmitted), or tells clr to run AMD's batch (kNative,
++// reason counted), or reports a submission failure (kFailed).
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "utils/nontemporal.hpp"  // amd::AlignedVector64
++
++namespace amd {
++class AccumulateCommand;
++namespace device {  // clr's `device` is an alias of amd::device (include/vdi_common.hpp)
++class VirtualDevice;
++}  // namespace device
++}  // namespace amd
++
++namespace paoai {
++namespace pm4 {
++
++// PAOAI_PM4=1 or PAOAI_PM4_TRACE=1 in the environment when libamdhip64 was loaded.
++extern const bool gListsOn;
++
++class BatchList;  // per clr PacketBatch: the retained list and the batch content it was built from
++
++enum class Submit { kNative, kSubmitted, kFailed };
++
++// |slot| lives in the clr PacketBatch (freed with the graph exec, after its last launch completed). |names| = the batch's
++// kernel-name pointers index-aligned with |flat| (nullptr entries for barriers), used only by the stopwatch.
++Submit TrySubmit(amd::device::VirtualDevice* vdev, std::shared_ptr<BatchList>* slot,
++                 const amd::AlignedVector64<uint8_t>& flat, const std::vector<uint32_t>& headers,
++                 const std::vector<uint8_t>* metadata, amd::AccumulateCommand* cmd, bool attach_signal,
++                 int segment_id, size_t batch_index, const std::vector<const std::string*>* names);
++
++}  // namespace pm4
++}  // namespace paoai
+diff --git a/projects/clr/rocclr/device/rocm/paoai_pm4list_core.hpp b/projects/clr/rocclr/device/rocm/paoai_pm4list_core.hpp
+new file mode 100644
+index 0000000000..5eb0de9527
+--- /dev/null
++++ b/projects/clr/rocclr/device/rocm/paoai_pm4list_core.hpp
+@@ -0,0 +1,302 @@
++// Copyright (c) 2026 PaoAI. PaoAI D1 runtime (SPDX-License-Identifier: MIT).
++//
++// paoai_pm4list_core.hpp — the pure logic of the D1 retained-list path (no HSA / clr types), so it can be unit-tested on a
++// CPU: read the AQL packets of one clr graph batch, decide whether the batch can run as ONE retained PM4 list (or why not),
++// compose the list with the Redline-derived encoder (paoai_pm4_gfx11.hpp), detect a changed batch, and form the one vendor
++// AQL packet that replaces the batch. AQL packet layout: HSA Runtime Programmer's Reference (hsa_kernel_dispatch_packet_t,
++// hsa_barrier_and_packet_t); flat-buffer convention (header field INVALID, real header in a separate 32-bit word): AMD clr
++// hip_graph_internal.cpp PacketBatch::appendPacketToFlatBuffer (MIT).
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "paoai_pm4_gfx11.hpp"
++
++namespace paoai {
++namespace pm4 {
++
++constexpr size_t kAqlPacketBytes = 64;
++constexpr uint8_t kAqlTypeVendorSpecific = 0;
++constexpr uint8_t kAqlTypeInvalid = 1;
++constexpr uint8_t kAqlTypeKernelDispatch = 2;
++constexpr uint8_t kAqlTypeBarrierAnd = 3;
++constexpr uint8_t kAmdFormatExtKernelDispatch = 3;
++constexpr uint16_t kAqlBarrierBit = 1u << 8;
++constexpr int kAqlAcquireScopeShift = 9;
++constexpr int kAqlReleaseScopeShift = 11;
++constexpr size_t kCompletionSignalOffset = 56;
++
++// Why a batch did not run as a list. Each launch that falls back counts exactly one reason (FR-D-8).
++enum class Fallback : int {
++  kNone = 0,
++  kProfiler,         // a profiler, dispatch tracing or packet logging is active (FR-D-10)
++  kPacketType,       // a packet other than a kernel dispatch or a barrier-AND
++  kExtDispatch,      // AMD's extended kernel dispatch packet (clusters / dep signal)
++  kDepBarrier,       // a barrier that waits on other queues' signals
++  kMidSignal,        // a packet before the last carries its own completion signal
++  kDescriptor,       // the kernel descriptor could not be read
++  kKernargPreload,   // descriptor asks for kernarg preload SGPRs
++  kScratchEnable,    // COMPUTE_PGM_RSRC2.SCRATCH_EN set
++  kUserSgprCount,    // USER_SGPR count differs from the SGPRs a list writes
++  kEncoder,          // the encoder refused a job (detail = BuildErrorName)
++  kNoJobs,           // nothing to run (only plain barriers)
++  kTooBig,           // list longer than one INDIRECT_BUFFER can carry
++  kChurn,            // this batch was rebuilt too often; it stays on AMD's path
++  kAlloc,            // list memory could not be allocated
++  kCount
++};
++
++inline const char* FallbackName(Fallback f) {
++  switch (f) {
++    case Fallback::kNone: return "none";
++    case Fallback::kProfiler: return "profiler";
++    case Fallback::kPacketType: return "packet_type";
++    case Fallback::kExtDispatch: return "ext_dispatch";
++    case Fallback::kDepBarrier: return "dep_barrier";
++    case Fallback::kMidSignal: return "mid_signal";
++    case Fallback::kDescriptor: return "descriptor";
++    case Fallback::kKernargPreload: return "kernarg_preload";
++    case Fallback::kScratchEnable: return "scratch";
++    case Fallback::kUserSgprCount: return "n_user_sgprs";
++    case Fallback::kEncoder: return "encoder";
++    case Fallback::kNoJobs: return "no_jobs";
++    case Fallback::kTooBig: return "too_big";
++    case Fallback::kChurn: return "churn";
++    case Fallback::kAlloc: return "alloc";
++    case Fallback::kCount: break;
++  }
++  return "unknown";
++}
++
++template <typename T>
++inline T Load(const uint8_t* p, size_t off) {
++  T v;
++  std::memcpy(&v, p + off, sizeof(T));
++  return v;
++}
++
++inline uint8_t PacketType(uint32_t full_header) { return static_cast<uint8_t>(full_header & 0xff); }
++inline uint8_t AmdFormat(uint32_t full_header) { return static_cast<uint8_t>((full_header >> 16) & 0xff); }
++
++// hsa_kernel_dispatch_packet_t fields (byte offsets from the HSA spec).
++struct Dispatch {
++  uint16_t workgroup[3];
++  uint32_t grid[3];
++  uint32_t private_segment_size;
++  uint32_t group_segment_size;
++  uint64_t kernel_object;
++  uint64_t kernarg_address;
++  uint64_t completion_signal;
++};
++
++inline Dispatch ReadDispatch(const uint8_t* p) {
++  Dispatch d;
++  d.workgroup[0] = Load<uint16_t>(p, 4);
++  d.workgroup[1] = Load<uint16_t>(p, 6);
++  d.workgroup[2] = Load<uint16_t>(p, 8);
++  d.grid[0] = Load<uint32_t>(p, 12);
++  d.grid[1] = Load<uint32_t>(p, 16);
++  d.grid[2] = Load<uint32_t>(p, 20);
++  d.private_segment_size = Load<uint32_t>(p, 24);
++  d.group_segment_size = Load<uint32_t>(p, 28);
++  d.kernel_object = Load<uint64_t>(p, 32);
++  d.kernarg_address = Load<uint64_t>(p, 40);
++  d.completion_signal = Load<uint64_t>(p, kCompletionSignalOffset);
++  return d;
++}
++
++// One job of a list: everything the encoder needs, fixed at build time.
++struct Job {
++  size_t packet_index = 0;
++  uint64_t kernel_object = 0;
++  KernelImage image;
++  uint32_t grid[3] = {0, 0, 0};
++  uint16_t workgroup[3] = {0, 0, 0};
++  uint32_t sgprs[16] = {};
++  size_t sgpr_count = 0;
++};
++
++struct PlanResult {
++  Fallback reason = Fallback::kNone;
++  std::string detail;  // encoder error name or packet index, for the debug log
++  std::vector<Job> jobs;
++};
++
++// Signals and dep signals are re-patched by clr at every launch (ApplyHwEventPatches), so these checks run every launch.
++// Rules: only the batch's LAST packet may carry a completion signal; no barrier may wait on signals.
++inline Fallback LaunchSignalCheck(const uint8_t* flat, const uint32_t* headers, size_t n) {
++  for (size_t i = 0; i < n; ++i) {
++    const uint8_t* p = flat + i * kAqlPacketBytes;
++    const uint8_t type = PacketType(headers[i]);
++    if (type == kAqlTypeBarrierAnd) {
++      for (size_t k = 0; k < 5; ++k) {
++        if (Load<uint64_t>(p, 8 + 8 * k) != 0) return Fallback::kDepBarrier;
++      }
++    }
++    if (i + 1 != n && Load<uint64_t>(p, kCompletionSignalOffset) != 0) return Fallback::kMidSignal;
++  }
++  return Fallback::kNone;
++}
++
++// Decide whether a batch can be a list and collect its jobs. |read_descriptor(kernel_object, out64)| returns false when the
++// 64-byte AMDHSA kernel descriptor cannot be read.
++template <typename DescriptorReader>
++inline PlanResult PlanBatch(const uint8_t* flat, const uint32_t* headers, size_t n, DescriptorReader&& read_descriptor) {
++  PlanResult r;
++  r.reason = LaunchSignalCheck(flat, headers, n);
++  if (r.reason != Fallback::kNone) return r;
++  for (size_t i = 0; i < n; ++i) {
++    const uint8_t* p = flat + i * kAqlPacketBytes;
++    const uint8_t type = PacketType(headers[i]);
++    if (type == kAqlTypeBarrierAnd) continue;  // plain barrier: the list already waits before every job
++    if (type == kAqlTypeVendorSpecific && AmdFormat(headers[i]) == kAmdFormatExtKernelDispatch) {
++      r.reason = Fallback::kExtDispatch;
++      r.detail = std::to_string(i);
++      return r;
++    }
++    if (type != kAqlTypeKernelDispatch) {
++      r.reason = Fallback::kPacketType;
++      r.detail = std::to_string(i) + ":" + std::to_string(type);
++      return r;
++    }
++    const Dispatch d = ReadDispatch(p);
++    uint8_t kd[64];
++    if (d.kernel_object == 0 || !read_descriptor(d.kernel_object, kd)) {
++      r.reason = Fallback::kDescriptor;
++      r.detail = std::to_string(i);
++      return r;
++    }
++    const uint32_t kd_private = Load<uint32_t>(kd, 4);
++    const int64_t entry_offset = Load<int64_t>(kd, 16);
++    const uint32_t rsrc3 = Load<uint32_t>(kd, 44);
++    const uint32_t rsrc1 = Load<uint32_t>(kd, 48);
++    const uint32_t rsrc2 = Load<uint32_t>(kd, 52);
++    const uint16_t props = Load<uint16_t>(kd, 56);
++    const uint16_t preload = Load<uint16_t>(kd, 58);
++    if (preload != 0) {
++      r.reason = Fallback::kKernargPreload;
++      return r;
++    }
++    if ((rsrc2 & 1u) != 0 || kd_private != 0 || d.private_segment_size != 0) {
++      r.reason = Fallback::kScratchEnable;
++      r.detail = std::to_string(i);
++      return r;
++    }
++    Job job;
++    job.packet_index = i;
++    job.kernel_object = d.kernel_object;
++    for (int a = 0; a < 3; ++a) {
++      job.grid[a] = d.grid[a];
++      job.workgroup[a] = d.workgroup[a];
++    }
++    BuildError e = CheckGeometry(job.grid, job.workgroup);
++    if (e == BuildError::kNone) e = HsaUserSgprs(props, d.kernarg_address, job.sgprs, &job.sgpr_count);
++    if (e != BuildError::kNone) {
++      r.reason = Fallback::kEncoder;
++      r.detail = BuildErrorName(e);
++      return r;
++    }
++    if (((rsrc2 >> 1) & 0x1fu) != job.sgpr_count) {
++      r.reason = Fallback::kUserSgprCount;
++      return r;
++    }
++    KernelImage& im = job.image;
++    im.code_entry = entry_offset >= 0 ? d.kernel_object + static_cast<uint64_t>(entry_offset)
++                                      : d.kernel_object - static_cast<uint64_t>(-entry_offset);
++    im.compute_pgm_rsrc1 = rsrc1;
++    im.compute_pgm_rsrc2 = rsrc2;
++    im.compute_pgm_rsrc3 = rsrc3;
++    im.group_segment_size = d.group_segment_size;  // clr's static + dynamic LDS, as the CP would use it
++    im.private_segment_size = 0;                   // scratch users were sent back above
++    im.dynamic_callstack = (props & (1u << 11)) != 0;
++    im.wave32 = (props & kPropWave32) != 0;
++    im.kernel_code_properties = props;
++    r.jobs.push_back(job);
++  }
++  if (r.jobs.empty()) r.reason = Fallback::kNoJobs;
++  return r;
++}
++
++// Compose the list. Speed list: AppendAcquireSystem, then per job [safe wait unless first] + dispatch, then AppendWaitIdle +
++// AppendAcquireSystem (FR-D-7). Trace list (|timestamps| != 0): the same plus a GPU timestamp before (start) and after (end, bottom of
++// pipe) every job, 16 bytes per job at |timestamps| (P7 / L1 stopwatch).
++inline PlanResult ComposeList(const std::vector<Job>& jobs, uint64_t timestamps, std::vector<uint32_t>* words) {
++  PlanResult r;
++  CommandWriter w(true);
++  w.AppendAcquireSystem();
++  for (size_t j = 0; j < jobs.size(); ++j) {
++    if (j > 0) w.AppendSafeWait();
++    if (timestamps != 0) w.AppendStartStamp(timestamps + 16 * j);
++    const BuildError e = w.AppendDispatch(jobs[j].image, jobs[j].grid, jobs[j].workgroup, 0, jobs[j].sgprs,
++                                         jobs[j].sgpr_count);
++    if (e != BuildError::kNone) {
++      r.reason = Fallback::kEncoder;
++      r.detail = BuildErrorName(e);
++      return r;
++    }
++    if (timestamps != 0) w.AppendEndStamp(timestamps + 16 * j + 8);
++  }
++  w.AppendWaitIdle();
++  w.AppendAcquireSystem();
++  if (w.size_dwords() > kMaxIndirectBufferDwords) {
++    r.reason = Fallback::kTooBig;
++    return r;
++  }
++  *words = w.words();
++  return r;
++}
++
++// The batch content a list was built from: every packet's bytes 0..55 (the completion signal is per launch) and the full
++// header words, with barrier dep-signal fields (bytes 8..47, per launch) zeroed.
++inline void Snapshot(const uint8_t* flat, const uint32_t* headers, size_t n, std::vector<uint8_t>* bytes,
++                     std::vector<uint32_t>* hdrs) {
++  bytes->assign(flat, flat + n * kAqlPacketBytes);
++  hdrs->assign(headers, headers + n);
++  for (size_t i = 0; i < n; ++i) {
++    uint8_t* p = bytes->data() + i * kAqlPacketBytes;
++    std::memset(p + kCompletionSignalOffset, 0, 8);
++    if (PacketType(headers[i]) == kAqlTypeBarrierAnd) std::memset(p + 8, 0, 40);
++  }
++}
++
++inline bool SameAsSnapshot(const uint8_t* flat, const uint32_t* headers, size_t n, const std::vector<uint8_t>& bytes,
++                           const std::vector<uint32_t>& hdrs) {
++  if (hdrs.size() != n || bytes.size() != n * kAqlPacketBytes) return false;
++  if (std::memcmp(hdrs.data(), headers, n * sizeof(uint32_t)) != 0) return false;
++  for (size_t i = 0; i < n; ++i) {
++    const uint8_t* a = flat + i * kAqlPacketBytes;
++    const uint8_t* b = bytes.data() + i * kAqlPacketBytes;
++    if (PacketType(headers[i]) == kAqlTypeBarrierAnd) {
++      if (std::memcmp(a, b, 8) != 0 || std::memcmp(a + 48, b + 48, 8) != 0) return false;
++    } else if (std::memcmp(a, b, kCompletionSignalOffset) != 0) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// The one vendor packet that replaces the batch, in clr's flat-batch form: |flat64| has the INVALID type in the header field
++// (the real header is published last by clr), |full_header| = header | AMD format << 16. Barrier bit set; the acquire scope of
++// the batch's first packet and the release scope of its last packet are kept; the completion signal is the batch's last
++// packet's signal for this launch (0 if none).
++inline BuildError ListPacket(uint64_t list_address, uint32_t dwords, const uint32_t* headers, size_t n,
++                             uint64_t last_completion_signal, uint8_t flat64[64], uint32_t* full_header) {
++  uint32_t header_word = 0;
++  const BuildError e = Pm4IbPacket(list_address, dwords, last_completion_signal, flat64, &header_word);
++  if (e != BuildError::kNone) return e;
++  const uint32_t acquire = (headers[0] >> kAqlAcquireScopeShift) & 3u;
++  const uint32_t release = (headers[n - 1] >> kAqlReleaseScopeShift) & 3u;
++  const uint16_t header = static_cast<uint16_t>((header_word & 0xffffu) | (acquire << kAqlAcquireScopeShift) |
++                                                (release << kAqlReleaseScopeShift));
++  *full_header = static_cast<uint32_t>(header) | (header_word & 0xffff0000u);
++  const uint16_t invalid = kAqlTypeInvalid;
++  std::memcpy(flat64, &invalid, sizeof(invalid));
++  return BuildError::kNone;
++}
++
++}  // namespace pm4
++}  // namespace paoai

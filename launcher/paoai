@@ -1,0 +1,780 @@
+#!/bin/bash
+# paoai — PaoAI engine 2.3.0 multi-model launcher (/opt/paoai/bin/paoai; ENTRYPOINT, CMD serve).
+# Routes Qwen4-35B-A3B v2 & v1 (Q4/Q5/Q6/Q8-2.0 & 1.0 + shared --ple + built-in 1207 MTP / optional DFlash2 + vision),
+# Inkling-2-Mini (NVFP4/Q3-1.0 + DFlash2/DSpark + optional mmproj), FN-Q4-2.0, 27B-Q4-1.1, and 1.0.0 FN cleanly.
+# Commands: serve (default; --dry-run, --model-tier q4|q5|q6|q8|nvfp4|q3) · doctor · verify · version · list.
+# Exit codes: 0 ok · 2 no / unknown / several models · 3 draft head or PLE shard differs/missing · 4 doctor found a FAIL.
+# Copyright (c) 2026 PaoAI. SPDX-License-Identifier: MIT.
+set -u
+VERSION_LINE="PaoAI engine 2.3.0 · 35B bin-35b-v2 · Inkling2 bin-inkling2 · FN2 bin-fn2 · 27B tg5 · FN 1.0 e42b10d38"
+O=${PAOAI_HOME:-/opt/paoai}; M=${PAOAI_MODELS:-/models}
+TESTED_KERNEL_FN=7.2.9-200.fc44.x86_64
+TESTED_KERNEL_27B=7.2.9-200.fc44.x86_64
+TESTED_KERNEL_FN2=7.2.9-200.fc44.x86_64
+TESTED_KERNEL_35B=7.3.4-300.fc45.x86_64
+TESTED_KERNEL_INK=7.3.4-300.fc45.x86_64
+# shellcheck source=/dev/null
+source "$O/profiles.sh"
+
+say(){ printf 'paoai: %s\n' "$*" >&2; }
+hf_model_line(){ printf 'hf download %s %s --local-dir ~/paoai-models' "${P_REPO[$1]}" "${P_FILE[$1]}"; }
+hf_head_line(){ printf 'hf download %s %s --revision %s --local-dir ~/paoai-models' "$HEAD_REPO" "$HEAD_PATH" "$HEAD_REV"; }
+hf_head2_line(){ printf 'hf download %s %s --local-dir ~/paoai-models' "$HEAD2_REPO" "$HEAD2_FILE"; }
+hf_df35b_line(){ printf 'hf download %s %s --local-dir ~/paoai-models' "$DF35B_REPO" "$DF35B_FILE"; }
+supported(){ local i; for i in "${PROFILE_IDS[@]}"; do printf '  %s  (%s, %s B, engine %s)\n' "${P_FILE[$i]}" "${P_NAME[$i]}" "${P_BYTES[$i]}" "${P_ENGINE[$i]}"; done; }
+fp16(){ head -c 16777216 -- "$1" | sha256sum | cut -c1-64; }
+
+profile_of(){
+  local f=$1 sz i fp=""
+  [ -f "$f" ] || return 0
+  sz=$(stat -L -c %s -- "$f" 2>/dev/null) || return 0
+  for i in "${PROFILE_IDS[@]}"; do
+    if [ "$sz" = "${P_BYTES[$i]}" ]; then
+      [ -n "$fp" ] || fp=$(fp16 "$f")
+      [ "$fp" = "${P_FP[$i]}" ] && { echo "$i"; return 0; }
+    fi
+  done
+  return 0
+}
+
+pick_model(){
+  local f id found=() ids=() want_ids=() w k
+  local tier=${PAOAI_TIER:-}
+  if [ -n "${PAOAI_MODEL:-}" ]; then
+    case $PAOAI_MODEL in /*) f=$PAOAI_MODEL;; *) f=$M/$PAOAI_MODEL;; esac
+    id=$(profile_of "$f")
+    [ -n "$id" ] || { say "PAOAI_MODEL=$PAOAI_MODEL is not a supported model file in $M. Supported files:"; supported >&2; exit 2; }
+    MODEL_FILE=$f; MODEL_ID=$id; return 0
+  fi
+  shopt -s nullglob
+  for f in "$M"/*.gguf; do id=$(profile_of "$f"); [ -n "$id" ] && { found+=("$f"); ids+=("$id"); }; done
+  shopt -u nullglob
+  if [ -n "$tier" ]; then
+    tier=${tier,,}
+    case $tier in
+      nvfp4|inkling2-nvfp4-1.0) want_ids=("inkling2-nvfp4-1.0");;
+      q3|inkling2-q3-1.0) want_ids=("inkling2-q3-1.0");;
+      q4) want_ids=("35b-q4-2.0" "35b-q4-1.0");;
+      q5) want_ids=("35b-q5-2.0" "35b-q5-1.0");;
+      q6) want_ids=("35b-q6-2.0" "35b-q6-1.0");;
+      q8) want_ids=("35b-q8-2.0" "35b-q8-1.0");;
+      q4-2.0|35b-q4-2.0) want_ids=("35b-q4-2.0");;
+      q5-2.0|35b-q5-2.0) want_ids=("35b-q5-2.0");;
+      q6-2.0|35b-q6-2.0) want_ids=("35b-q6-2.0");;
+      q8-2.0|35b-q8-2.0) want_ids=("35b-q8-2.0");;
+      q4-1.0|35b-q4-1.0) want_ids=("35b-q4-1.0");;
+      q5-1.0|35b-q5-1.0) want_ids=("35b-q5-1.0");;
+      q6-1.0|35b-q6-1.0) want_ids=("35b-q6-1.0");;
+      q8-1.0|35b-q8-1.0) want_ids=("35b-q8-1.0");;
+      *) want_ids=("$tier");;
+    esac
+    for w in "${want_ids[@]}"; do
+      for k in "${!ids[@]}"; do
+        if [ "${ids[$k]}" = "$w" ]; then
+          MODEL_FILE=${found[$k]}; MODEL_ID=${ids[$k]}; return 0
+        fi
+      done
+    done
+    say "requested tier '$tier' (${want_ids[*]}) not found in $M. Supported files:"; supported >&2; exit 2
+  fi
+  if [ ${#found[@]} = 0 ]; then
+    say "no supported model in $M (a file is supported when its name ends in .gguf and its size and first 16 MiB match). Supported files:"
+    supported >&2; say "get one with: $(hf_model_line "${PROFILE_IDS[0]}")"; exit 2
+  fi
+  if [ ${#found[@]} -gt 1 ]; then
+    local all_ink=1 all_35b=1
+    for id in "${ids[@]}"; do
+      [ "${P_ENGINE[$id]}" = "inkling2" ] || all_ink=0
+      [ "${P_ENGINE[$id]}" = "35b" ] || all_35b=0
+    done
+    if [ "$all_35b" = "1" ]; then
+      for w in 35b-q4-2.0 35b-q4-1.0; do
+        for k in "${!ids[@]}"; do
+          if [ "${ids[$k]}" = "$w" ]; then
+            MODEL_FILE=${found[$k]}; MODEL_ID=${ids[$k]}
+            say "multiple 35B tiers in $M; defaulting to ${P_NAME[$MODEL_ID]} (override with PAOAI_TIER=q4|q5|q6|q8 or --model-tier)"
+            return 0
+          fi
+        done
+      done
+    fi
+    if [ "$all_ink" = "1" ]; then
+      for k in "${!ids[@]}"; do
+        if [ "${ids[$k]}" = "inkling2-nvfp4-1.0" ]; then
+          MODEL_FILE=${found[$k]}; MODEL_ID=${ids[$k]}
+          say "multiple Inkling-2-Mini tiers in $M; defaulting to ${P_NAME[$MODEL_ID]} (override with PAOAI_TIER=q3 or --model-tier)"
+          return 0
+        fi
+      done
+    fi
+    say "several supported models in $M: $(for f in "${found[@]}"; do printf '%s ' "${f##*/}"; done)— set PAOAI_MODEL=<file name> or PAOAI_TIER=q4|q5|q6|q8|nvfp4|q3 to pick one"; exit 2
+  fi
+  MODEL_FILE=${found[0]}; MODEL_ID=${ids[0]}
+}
+
+find_head_fn(){
+  local f s
+  HEAD=""
+  for f in "$M/$HEAD_FILE" "$M/$HEAD_PATH"; do [ -f "$f" ] && { HEAD=$f; break; }; done
+  if [ -z "$HEAD" ]; then say "draft head not found: serving without it (writing is slower). Get it with: $(hf_head_line)"; return 0; fi
+  s=$(stat -L -c %s -- "$HEAD")
+  if [ "$s" != "$HEAD_BYTES" ] || [ "$(sha256sum -- "$HEAD" | cut -c1-64)" != "$HEAD_SHA" ]; then
+    say "draft head differs from the tested file: ${HEAD#"$M"/} (want $HEAD_BYTES B, sha256 $HEAD_SHA). Download it again: $(hf_head_line)"; exit 3
+  fi
+}
+
+find_head_fn2(){
+  local f s
+  HEAD=""
+  for f in "$M/$HEAD2_FILE" "$M/MTP/$HEAD2_FILE" "$M/$HEAD2_ALT_FILE" "$M/MTP/$HEAD2_ALT_FILE"; do
+    [ -f "$f" ] && { HEAD=$f; break; }
+  done
+  if [ -z "$HEAD" ]; then say "draft head not found: serving without it (writing is slower). Get it with: $(hf_head2_line)"; return 0; fi
+  s=$(stat -L -c %s -- "$HEAD")
+  if [ "$s" = "$HEAD2_BYTES" ]; then
+    [ "$(sha256sum -- "$HEAD" | cut -c1-64)" = "$HEAD2_SHA" ] && return 0
+    say "draft head differs from the tested file: ${HEAD#"$M"/} (want $HEAD2_BYTES B, sha256 $HEAD2_SHA). Download it again: $(hf_head2_line)"; exit 3
+  elif [ "$s" = "$HEAD2_ALT_BYTES" ]; then
+    [ "$(sha256sum -- "$HEAD" | cut -c1-64)" = "$HEAD2_ALT_SHA" ] && return 0
+    say "draft head differs from the tested file: ${HEAD#"$M"/} (want $HEAD2_ALT_BYTES B, sha256 $HEAD2_ALT_SHA)."; exit 3
+  else
+    say "draft head differs from the tested file: ${HEAD#"$M"/} (want $HEAD2_BYTES B, sha256 $HEAD2_SHA). Download it again: $(hf_head2_line)"; exit 3
+  fi
+}
+
+find_drafter_inkling2(){
+  local f sz want=${PAOAI_DRAFTER:-auto} df2="" dsp=""
+  INK_DRAFTER=""; INK_DRAFTER_TYPE=""; INK_DRAFTER_NMAX=""
+  want=${want,,}
+  [ "$want" = "none" ] || [ "$want" = "off" ] || [ "$want" = "0" ] && return 0
+  shopt -s nullglob
+  for f in "$M"/*.gguf; do
+    sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$INK_DF2_BYTES" ] && [ -z "$df2" ]; then
+      [ "$(fp16 "$f")" = "$INK_DF2_FP" ] && df2=$f
+    elif [ "$sz" = "$INK_DSP_BYTES" ] && [ -z "$dsp" ]; then
+      [ "$(fp16 "$f")" = "$INK_DSP_FP" ] && dsp=$f
+    fi
+  done
+  shopt -u nullglob
+  if [ "$want" = "dflash2" ] || [ "$want" = "dflash" ]; then
+    [ -n "$df2" ] || { say "PAOAI_DRAFTER=$want requested but verified $INK_DF2_FILE not found in $M"; exit 3; }
+    INK_DRAFTER=$df2; INK_DRAFTER_TYPE="draft-dflash2"; INK_DRAFTER_NMAX="5"
+  elif [ "$want" = "dspark" ]; then
+    [ -n "$dsp" ] || { say "PAOAI_DRAFTER=dspark requested but verified $INK_DSP_FILE not found in $M"; exit 3; }
+    INK_DRAFTER=$dsp; INK_DRAFTER_TYPE="draft-dspark"; INK_DRAFTER_NMAX="4"
+  elif [ "$want" = "auto" ]; then
+    if [ -n "$df2" ]; then
+      INK_DRAFTER=$df2; INK_DRAFTER_TYPE="draft-dflash2"; INK_DRAFTER_NMAX="5"
+    elif [ -n "$dsp" ]; then
+      INK_DRAFTER=$dsp; INK_DRAFTER_TYPE="draft-dspark"; INK_DRAFTER_NMAX="4"
+    else
+      say "no Inkling-2-Mini drafter found in $M: serving bare decode (get $INK_DF2_FILE for faster writing)"
+    fi
+  else
+    say "PAOAI_DRAFTER must be auto, dflash2, dspark, or none (got '$want')"; exit 2
+  fi
+}
+
+find_mmproj_inkling2(){
+  local f sz
+  MMPROJ=""
+  [ "${PAOAI_NO_VISION:-0}" = "1" ] && return 0
+  if [ -f "$M/$MMPROJ_INK_FILE" ]; then
+    sz=$(stat -L -c %s -- "$M/$MMPROJ_INK_FILE" 2>/dev/null || echo 0)
+    if [ "$sz" = "$MMPROJ_INK_BYTES" ] && [ "$(fp16 "$M/$MMPROJ_INK_FILE")" = "$MMPROJ_INK_FP" ]; then
+      MMPROJ="$M/$MMPROJ_INK_FILE"; return 0
+    fi
+    say "$MMPROJ_INK_FILE failed size/header check; skipping vision projection"
+    return 0
+  fi
+  shopt -s nullglob
+  for f in "$M"/*.gguf; do
+    sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$MMPROJ_INK_BYTES" ] && [ "$(fp16 "$f")" = "$MMPROJ_INK_FP" ]; then
+      MMPROJ=$f; break
+    fi
+  done
+  shopt -u nullglob
+}
+
+npu_ready_27b(){
+  NPU_ACTIVE=0; NPU_REASON=""
+  if [ "${PAOAI_GPU_ONLY:-0}" = "1" ]; then
+    NPU_REASON="PAOAI_GPU_ONLY=1 set"; return 0
+  fi
+  local cmdline=""
+  cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+  if grep -qw 'amd_iommu=off' <<<"$cmdline"; then
+    NPU_REASON="kernel has amd_iommu=off (switch to iommu=pt and reboot to enable NPU prompt acceleration)"; return 0
+  fi
+  if [ -n "$cmdline" ] && ! grep -qw 'iommu=pt' <<<"$cmdline"; then
+    NPU_REASON="kernel missing iommu=pt"; return 0
+  fi
+  if [ ! -e /dev/accel/accel0 ] || [ ! -r /dev/accel/accel0 ] || [ ! -w /dev/accel/accel0 ]; then
+    NPU_REASON="/dev/accel/accel0 missing or not accessible (pass --device /dev/accel)"; return 0
+  fi
+  local lim=""
+  lim=$(ulimit -l 2>/dev/null || true)
+  if [ "$lim" != "unlimited" ]; then
+    NPU_REASON="memlock limit is ${lim:-unknown} KiB (need unlimited via 99-paoai-memlock.conf)"; return 0
+  fi
+  NPU_ACTIVE=1; NPU_REASON="ready"
+}
+
+render_inkling2(){
+  local ctx=${PAOAI_CTX:-${P_CTX[$MODEL_ID]}} port=${PAOAI_PORT:-8080} kv=${PAOAI_KV:-q8_0} a
+  case $ctx in ''|*[!0-9]*) say "PAOAI_CTX must be a number of tokens (got '$ctx')"; exit 2;; esac
+  case $port in ''|*[!0-9]*) say "PAOAI_PORT must be a port number (got '$port')"; exit 2;; esac
+  kv=${kv,,}
+  case $kv in q8_0|f16) ;; *) say "PAOAI_KV must be q8_0 or f16 (got '$kv')"; exit 2;; esac
+  CMD_ENV=("${ENGINE_INK_GPU_ENV[@]}")
+  NPU_ACTIVE=0; NPU_REASON="default; set PAOAI_INKLING2_NPU=1 to opt in"
+  if [ "${PAOAI_INKLING2_NPU:-0}" = "1" ]; then
+    npu_ready_27b
+    if [ "$NPU_ACTIVE" = "1" ]; then
+      CMD_ENV+=("${ENGINE_INK_NPU_ENV[@]}")
+    else
+      say "Inkling-2-Mini opt-in NPU unavailable ($NPU_REASON); serving GPU-only"
+    fi
+  fi
+  [ -n "${PAOAI_PD_VERIFY:-}" ] && CMD_ENV+=("PAOAI_PD_VERIFY=$PAOAI_PD_VERIFY")
+  CMD=("$ENGINE_INK_BIN")
+  for a in "${ENGINE_INK_ARGS[@]}"; do
+    case $a in
+      @MODEL@) a=$MODEL_FILE;; @CTX@) a=$ctx;; @KV@) a=$kv;; @ALIAS@) a=${P_FILE[$MODEL_ID]%.gguf};;
+      @CORS@) a=${PAOAI_CORS_ORIGINS:-localhost};; @HOST@) a=0.0.0.0;; @PORT@) a=$port;;
+      --reasoning-loop-guard) [ "${PAOAI_LOOP_GUARD:-1}" = 0 ] && a=--no-reasoning-loop-guard;;
+    esac
+    CMD+=("$a")
+  done
+  if [ -n "$INK_DRAFTER" ]; then
+    CMD+=(-md "$INK_DRAFTER" --spec-type "$INK_DRAFTER_TYPE" --spec-draft-n-max "$INK_DRAFTER_NMAX" --spec-draft-sampling probabilistic -ngld 99)
+  fi
+  [ -n "$MMPROJ" ] && CMD+=(--mmproj "$MMPROJ")
+  [ -n "${PAOAI_API_KEY:-}" ] && CMD+=(--api-key "$PAOAI_API_KEY")
+  PORT=$port; CTX=$ctx; KV_TYPE=$kv
+}
+
+render_fn(){
+  local ctx=${PAOAI_CTX:-${P_CTX[$MODEL_ID]}} port=${PAOAI_PORT:-8080} a skip=0 s
+  case $ctx in ''|*[!0-9]*) say "PAOAI_CTX must be a number of tokens (got '$ctx')"; exit 2;; esac
+  case $port in ''|*[!0-9]*) say "PAOAI_PORT must be a port number (got '$port')"; exit 2;; esac
+  CMD_ENV=("${ENGINE_ENV[@]}"); CMD=("$ENGINE_BIN")
+  for a in "${ENGINE_ARGS[@]}"; do
+    if [ $skip = 1 ]; then skip=0; continue; fi
+    if [ -z "$HEAD" ]; then for s in "${SPEC_ARGS[@]}"; do [ "$a" = "$s" ] && { skip=1; break; }; done; [ $skip = 1 ] && continue; fi
+    case $a in
+      @MODEL@) a=$MODEL_FILE;; @HEAD@) a=$HEAD;; @CTX@) a=$ctx;; @ALIAS@) a=${P_FILE[$MODEL_ID]%.gguf};; @CORS@) a=${PAOAI_CORS_ORIGINS:-localhost};;
+      --reasoning-loop-guard) [ "${PAOAI_LOOP_GUARD:-1}" = 0 ] && a=--no-reasoning-loop-guard;; @HOST@) a=0.0.0.0;; @PORT@) a=$port;;
+    esac
+    CMD+=("$a")
+  done
+  [ -n "${PAOAI_API_KEY:-}" ] && CMD+=(--api-key "$PAOAI_API_KEY")
+  PORT=$port; CTX=$ctx
+}
+
+find_ple_35b(){
+  local f sz fp ple_q8="" ple_iq4="" mem_kib=0 want=""
+  PLE=""; PLE_KIND=""
+  if [ -n "${PAOAI_PLE:-}" ]; then
+    case ${PAOAI_PLE,,} in
+      q8|q8_0) want="$M/$PLE_Q8_FILE";;
+      iq4|iq4_nl) want="$M/$PLE_IQ4_FILE";;
+      /*) want="$PAOAI_PLE";;
+      *) want="$M/$PAOAI_PLE";;
+    esac
+    [ -f "$want" ] || { say "PAOAI_PLE=$PAOAI_PLE not found at $want"; exit 3; }
+    sz=$(stat -L -c %s -- "$want" 2>/dev/null || echo 0)
+    fp=$(fp16 "$want")
+    if [ "$sz" = "$PLE_Q8_BYTES" ] && [ "$fp" = "$PLE_Q8_FP" ]; then
+      PLE="$want"; PLE_KIND="PLE-Q8_0"; return 0
+    elif [ "$sz" = "$PLE_IQ4_BYTES" ] && [ "$fp" = "$PLE_IQ4_FP" ]; then
+      PLE="$want"; PLE_KIND="PLE-IQ4_NL"; return 0
+    else
+      say "PAOAI_PLE ($want) size/head16m does not match verified PLE-Q8_0 or PLE-IQ4_NL shard"; exit 3
+    fi
+  fi
+  shopt -s nullglob
+  for f in "$M"/*.gguf; do
+    sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$PLE_Q8_BYTES" ] && [ -z "$ple_q8" ]; then
+      [ "$(fp16 "$f")" = "$PLE_Q8_FP" ] && ple_q8=$f
+    elif [ "$sz" = "$PLE_IQ4_BYTES" ] && [ -z "$ple_iq4" ]; then
+      [ "$(fp16 "$f")" = "$PLE_IQ4_FP" ] && ple_iq4=$f
+    fi
+  done
+  shopt -u nullglob
+  mem_kib=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ -n "$ple_q8" ] && [ -n "$ple_iq4" ]; then
+    if [ "$mem_kib" -ge 50331648 ] 2>/dev/null; then
+      PLE="$ple_q8"; PLE_KIND="PLE-Q8_0"
+    else
+      PLE="$ple_iq4"; PLE_KIND="PLE-IQ4_NL"
+    fi
+  elif [ -n "$ple_q8" ]; then
+    PLE="$ple_q8"; PLE_KIND="PLE-Q8_0"
+  elif [ -n "$ple_iq4" ]; then
+    PLE="$ple_iq4"; PLE_KIND="PLE-IQ4_NL"
+  else
+    say "no shared 35B PLE shard found in $M (need $PLE_Q8_FILE or $PLE_IQ4_FILE). Download with: hf download $PLE_Q8_REPO $PLE_Q8_FILE --local-dir ~/paoai-models"; exit 3
+  fi
+}
+
+find_df2_35b(){
+  local f sz
+  DF35B=""
+  for f in "$M/$DF35B_FILE" "$M/MTP/$DF35B_FILE"; do
+    if [ -f "$f" ]; then
+      sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+      if [ "$sz" = "$DF35B_BYTES" ] && [ "$(fp16 "$f")" = "$DF35B_FP" ]; then
+        DF35B="$f"; return 0
+      fi
+    fi
+  done
+  shopt -s nullglob
+  for f in "$M"/*.gguf "$M"/MTP/*.gguf; do
+    sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$DF35B_BYTES" ] && [ "$(fp16 "$f")" = "$DF35B_FP" ]; then
+      DF35B="$f"; break
+    fi
+  done
+  shopt -u nullglob
+}
+
+find_drafter_35b(){
+  local want=${PAOAI_DRAFTER:-mtp}
+  want=${want,,}
+  DF35B_MODE=""; DF35B_DESC=""
+  find_df2_35b
+  case $want in
+    mtp|auto)
+      DF35B_MODE="mtp"
+      if [[ "$MODEL_ID" == *-2.0 ]]; then
+        DF35B_DESC="built-in 1207 MTP (n_max=4)"
+      else
+        DF35B_DESC="built-in MTP (n_max=2)"
+      fi
+      if [ -n "$DF35B" ]; then
+        say "optional DFlash2 sidecar detected (${DF35B#"$M"/}); using $DF35B_DESC by default (pass -e PAOAI_DRAFTER=dflash to enable DFlash2)"
+      fi
+      ;;
+    dflash|dflash2)
+      if [ -z "$DF35B" ]; then
+        say "PAOAI_DRAFTER=$want requested but verified $DF35B_FILE not found in $M. Download with: $(hf_df35b_line)"
+        exit 3
+      fi
+      DF35B_MODE="dflash"
+      DF35B_DESC="DFlash2 (${DF35B#"$M"/}, n_max=15)"
+      ;;
+    none|off|0)
+      DF35B_MODE="none"
+      DF35B_DESC="off (bare decode)"
+      ;;
+    *)
+      say "PAOAI_DRAFTER for 35B must be mtp, dflash, or none (got '$want')"; exit 2
+      ;;
+  esac
+}
+
+find_mmproj_35b(){
+  local f sz
+  MMPROJ=""
+  [ "${PAOAI_NO_VISION:-0}" = "1" ] && return 0
+  if [ -f "$M/$MMPROJ_35B_FILE" ]; then
+    sz=$(stat -L -c %s -- "$M/$MMPROJ_35B_FILE" 2>/dev/null || echo 0)
+    if [ "$sz" = "$MMPROJ_35B_BYTES" ] && [ "$(fp16 "$M/$MMPROJ_35B_FILE")" = "$MMPROJ_35B_FP" ]; then
+      MMPROJ="$M/$MMPROJ_35B_FILE"; return 0
+    fi
+    say "mmproj-F16.gguf failed size/header check; skipping vision projection"
+    return 0
+  fi
+  shopt -s nullglob
+  for f in "$M"/*.gguf; do
+    sz=$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$MMPROJ_35B_BYTES" ] && [ "$(fp16 "$f")" = "$MMPROJ_35B_FP" ]; then
+      MMPROJ=$f; break
+    fi
+  done
+  shopt -u nullglob
+}
+
+render_35b(){
+  local ctx="" port=${PAOAI_PORT:-8080} mem_kib=0 kv="" lzm="" is_v2=0 nmax=4 a
+  [[ "$MODEL_ID" == *-2.0 ]] && is_v2=1
+  mem_kib=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ -n "${PAOAI_CTX:-}" ]; then
+    ctx=$PAOAI_CTX
+  else
+    if [ "$mem_kib" -ge 100663296 ] 2>/dev/null; then
+      ctx=1048576
+    elif [ "$mem_kib" -ge 50331648 ] 2>/dev/null; then
+      ctx=262144
+    else
+      ctx=131072
+    fi
+  fi
+  if [ -n "${PAOAI_KV:-}" ]; then
+    kv=${PAOAI_KV,,}
+  elif [ "$is_v2" = "1" ]; then
+    kv=q8_0
+  else
+    kv=f16
+  fi
+  if [ -n "${PAOAI_LZM:-}" ]; then
+    lzm=${PAOAI_LZM,,}
+  elif [ "$is_v2" = "1" ] && [ "$mem_kib" -ge 100663296 ] 2>/dev/null; then
+    lzm=off
+  else
+    lzm=on-direct
+  fi
+  case $ctx in ''|*[!0-9]*) say "PAOAI_CTX must be a number of tokens (got '$ctx')"; exit 2;; esac
+  case $port in ''|*[!0-9]*) say "PAOAI_PORT must be a port number (got '$port')"; exit 2;; esac
+  case $kv in q8_0|f16) ;; *) say "PAOAI_KV must be q8_0 or f16 (got '$kv')"; exit 2;; esac
+  case $lzm in off|on-direct) ;; *) say "PAOAI_LZM must be off or on-direct (got '$lzm')"; exit 2;; esac
+  unset GGML_CUDA_GRAPH_OPT PAOAI_NPU_DEFER PAOAI_B_Z PAOAI_SCHED_MAX_SPLIT_INPUTS 2>/dev/null || true
+  CMD_ENV=("${ENGINE_35B_GPU_ENV[@]}")
+  NPU_ACTIVE=0; NPU_REASON="default; set PAOAI_35B_NPU=1 to opt in"
+  if [ "${PAOAI_35B_NPU:-0}" = "1" ]; then
+    npu_ready_27b
+    if [ "$NPU_ACTIVE" = "1" ]; then
+      CMD_ENV+=("${ENGINE_35B_NPU_ENV[@]}")
+    else
+      say "35B opt-in NPU unavailable ($NPU_REASON); serving GPU-only"
+    fi
+  fi
+  [ -n "${PAOAI_PD_VERIFY:-}" ] && CMD_ENV+=("PAOAI_PD_VERIFY=$PAOAI_PD_VERIFY")
+  [ -n "${PAOAI_PM4_STATS:-}" ] && CMD_ENV+=("PAOAI_PM4_STATS=$PAOAI_PM4_STATS")
+  CMD=("$ENGINE_35B_BIN")
+  for a in "${ENGINE_35B_ARGS[@]}"; do
+    case $a in
+      @MODEL@) a=$MODEL_FILE;; @PLE@) a=$PLE;; @LZM@) a=$lzm;; @KV@) a=$kv;; @CTX@) a=$ctx;;
+      @ALIAS@) a=${P_FILE[$MODEL_ID]%.gguf};; @CORS@) a=${PAOAI_CORS_ORIGINS:-localhost};;
+      @HOST@) a=0.0.0.0;; @PORT@) a=$port;;
+    esac
+    CMD+=("$a")
+  done
+  if [ "$DF35B_MODE" = "mtp" ]; then
+    [ "$is_v2" = "1" ] && nmax=4 || nmax=2
+    CMD+=(--spec-type draft-mtp --spec-draft-n-max "$nmax" --spec-draft-mtp-vocab 65536 --spec-draft-sampling probabilistic)
+  elif [ "$DF35B_MODE" = "dflash" ]; then
+    CMD+=(-md "$DF35B" -ngld 999 --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-mtp-vocab 65536 --spec-draft-sampling probabilistic)
+  fi
+  [ -n "$MMPROJ" ] && CMD+=(--mmproj "$MMPROJ")
+  [ "${PAOAI_LOOP_GUARD:-1}" = 0 ] && CMD+=(--no-reasoning-loop-guard)
+  [ -n "${PAOAI_API_KEY:-}" ] && CMD+=(--api-key "$PAOAI_API_KEY")
+  PORT=$port; CTX=$ctx; KV_TYPE=$kv; LZM_MODE=$lzm
+}
+
+render_fn2(){
+  local ctx=${PAOAI_CTX:-${P_CTX[$MODEL_ID]}} port=${PAOAI_PORT:-8080} a skip=0 s
+  case $ctx in ''|*[!0-9]*) say "PAOAI_CTX must be a number of tokens (got '$ctx')"; exit 2;; esac
+  case $port in ''|*[!0-9]*) say "PAOAI_PORT must be a port number (got '$port')"; exit 2;; esac
+  unset PAOAI_B_Z PAOAI_L4_Q PAOAI_L4_C GGML_CUDA_GRAPH_OPT PAOAI_NPU_DEFER PAOAI_SCHED_MAX_SPLIT_INPUTS 2>/dev/null || true
+  CMD_ENV=("${ENGINE_FN2_GPU_ENV[@]}")
+  NPU_ACTIVE=0; NPU_REASON=""
+  if [ "${PAOAI_FN2_NPU:-1}" = "0" ]; then
+    NPU_REASON="PAOAI_FN2_NPU=0 set"
+    say "FN2 NPU off ($NPU_REASON); serving GPU-only"
+  else
+    npu_ready_27b
+    if [ "$NPU_ACTIVE" = "1" ]; then
+      CMD_ENV+=("${ENGINE_FN2_NPU_ENV[@]}")
+    else
+      say "FN2 NPU unavailable ($NPU_REASON); serving GPU-only"
+    fi
+  fi
+  CMD=("$ENGINE_FN2_BIN")
+  for a in "${ENGINE_FN2_ARGS[@]}"; do
+    if [ $skip = 1 ]; then skip=0; continue; fi
+    if [ -z "$HEAD" ]; then for s in "${SPEC2_ARGS[@]}"; do [ "$a" = "$s" ] && { skip=1; break; }; done; [ $skip = 1 ] && continue; fi
+    case $a in
+      @MODEL@) a=$MODEL_FILE;; @HEAD@) a=$HEAD;; @CTX@) a=$ctx;; @ALIAS@) a=${P_FILE[$MODEL_ID]%.gguf};;
+      @CORS@) a=${PAOAI_CORS_ORIGINS:-localhost};; @HOST@) a=0.0.0.0;; @PORT@) a=$port;;
+    esac
+    CMD+=("$a")
+  done
+  [ "${PAOAI_LOOP_GUARD:-1}" = 0 ] && CMD+=(--no-reasoning-loop-guard)
+  [ -n "${PAOAI_API_KEY:-}" ] && CMD+=(--api-key "$PAOAI_API_KEY")
+  PORT=$port; CTX=$ctx
+}
+
+render_27b(){
+  local ctx=${PAOAI_CTX:-${P_CTX[$MODEL_ID]}} port=${PAOAI_PORT:-8080} budget=${PAOAI_REASONING_BUDGET:-6000} a
+  case $ctx in ''|*[!0-9]*) say "PAOAI_CTX must be a number of tokens (got '$ctx')"; exit 2;; esac
+  case $port in ''|*[!0-9]*) say "PAOAI_PORT must be a port number (got '$port')"; exit 2;; esac
+  case $budget in -1) ;; ''|*[!0-9]*) say "PAOAI_REASONING_BUDGET must be -1 or a non-negative integer (got '$budget')"; exit 2;; esac
+  npu_ready_27b
+  CMD_ENV=("${ENGINE_27B_GPU_ENV[@]}")
+  [ "$NPU_ACTIVE" = "1" ] && CMD_ENV+=("${ENGINE_27B_NPU_ENV[@]}")
+  CMD=("$ENGINE_27B_BIN")
+  for a in "${ENGINE_27B_ARGS[@]}"; do
+    case $a in
+      @MODEL@) a=$MODEL_FILE;; @CTX@) a=$ctx;; @ALIAS@) a=${P_FILE[$MODEL_ID]%.gguf};;
+      @CORS@) a=${PAOAI_CORS_ORIGINS:-localhost};; @HOST@) a=0.0.0.0;; @PORT@) a=$port;;
+    esac
+    CMD+=("$a")
+  done
+  if [ "$budget" -ge 0 ] 2>/dev/null; then
+    CMD+=(--reasoning-budget-enable --reasoning-budget "$budget" --reasoning-budget-intro-message '' --reasoning-budget-message $'\n</think>\n\n')
+    [ "${PAOAI_LOOP_GUARD:-1}" = 0 ] && CMD+=(--no-reasoning-loop-guard) || CMD+=(--reasoning-loop-guard)
+  fi
+  [ -n "${PAOAI_API_KEY:-}" ] && CMD+=(--api-key "$PAOAI_API_KEY")
+  PORT=$port; CTX=$ctx
+}
+
+health(){
+  ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" || exit 1
+    printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+    IFS= read -r -t 3 l <&3
+    [[ $l == *" 200 "* ]] ) 2>/dev/null
+}
+
+preread_mode(){
+  local d=${P_PREREAD[$MODEL_ID]}
+  [ "$d" = never ] && { [ "${PAOAI_PREREAD:-}" = 1 ] && say "pre-read: not for ${P_NAME[$MODEL_ID]}"; echo off; return; }
+  case ${PAOAI_PREREAD:-$d} in 0) echo off;; *) echo on;; esac
+}
+
+preread(){
+  local need avail t0 i
+  for i in $(seq 1 3600); do health && break; sleep 1; done
+  health || { say "pre-read: the server did not answer /health; skipped"; return 0; }
+  need=$(( P_NG_LEN[$MODEL_ID] / 1024 + 8 * 1024 * 1024 ))
+  avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+  if [ "$avail" -le "$need" ]; then say "pre-read skipped: MemAvailable $(( avail / 1048576 )) GiB too low"; return 0; fi
+  t0=$SECONDS; say "pre-read start: ${P_NG_LEN[$MODEL_ID]} B at byte ${P_NG_OFF[$MODEL_ID]}"
+  dd if="$MODEL_FILE" iflag=skip_bytes,count_bytes skip="${P_NG_OFF[$MODEL_ID]}" count="${P_NG_LEN[$MODEL_ID]}" bs=16M of=/dev/null status=none \
+    && say "pre-read end: $(( SECONDS - t0 )) s" || say "pre-read failed after $(( SECONDS - t0 )) s (serving goes on)"
+}
+
+cmd_serve(){
+  local dry=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) dry=1;;
+      --model-tier) shift; [ $# -gt 0 ] || { say "--model-tier requires q4|q5|q6|q8|nvfp4|q3"; exit 2; }; export PAOAI_TIER=$1;;
+      --model-tier=*) export PAOAI_TIER=${1#--model-tier=};;
+      *) say "unknown serve option: $1"; exit 2;;
+    esac
+    shift
+  done
+  echo "$VERSION_LINE"
+  pick_model
+  local eng=${P_ENGINE[$MODEL_ID]}
+  if [ "$eng" = "35b" ]; then
+    find_ple_35b
+    find_drafter_35b
+    find_mmproj_35b
+    render_35b
+    say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · ple: ${PLE#"$M"/} ($PLE_KIND) · drafter: $DF35B_DESC · vision: $([ -n "$MMPROJ" ] && echo "${MMPROJ#"$M"/}" || echo off) · kv: $KV_TYPE · lzm: $LZM_MODE · context $CTX tokens · mode: $([ "$NPU_ACTIVE" = 1 ] && echo "NPU+GPU (opt-in)" || echo "GPU-only ($NPU_REASON)")"
+  elif [ "$eng" = "inkling2" ]; then
+    find_drafter_inkling2
+    find_mmproj_inkling2
+    render_inkling2
+    say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · drafter: $([ -n "$INK_DRAFTER" ] && echo "${INK_DRAFTER#"$M"/} ($INK_DRAFTER_TYPE)" || echo off) · vision: $([ -n "$MMPROJ" ] && echo "${MMPROJ#"$M"/}" || echo off) · kv: $KV_TYPE · context $CTX tokens · mode: $([ "$NPU_ACTIVE" = 1 ] && echo "NPU+GPU 0x01 (opt-in)" || echo "GPU-only ($NPU_REASON)")"
+  elif [ "$eng" = "fn" ]; then
+    find_head_fn
+    render_fn
+    say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · context $CTX tokens · draft head: $([ -n "$HEAD" ] && echo yes || echo no) · pre-read: $(preread_mode)"
+  elif [ "$eng" = "fn2" ]; then
+    find_head_fn2
+    render_fn2
+    say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · context $CTX tokens · mode: $([ "$NPU_ACTIVE" = 1 ] && echo "NPU+GPU" || echo "GPU-only ($NPU_REASON)") · draft head: $([ -n "$HEAD" ] && echo yes || echo no)"
+  else
+    HEAD=""
+    render_27b
+    if [ "$NPU_ACTIVE" = "1" ]; then
+      say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · context $CTX tokens · mode: NPU+GPU · built-in drafter: yes"
+    else
+      say "model: ${MODEL_FILE#"$M"/} (${P_NAME[$MODEL_ID]}) · context $CTX tokens · mode: GPU-only ($NPU_REASON) · built-in drafter: yes"
+    fi
+  fi
+  if [ "$eng" != "fn" ] && [ "${PAOAI_NO_WEBUI:-0}" != "1" ] && [ -d /opt/paoai/webui ]; then
+    CMD+=(--path /opt/paoai/webui)
+  fi
+  if [ $dry = 1 ]; then
+    local e
+    for e in "${CMD_ENV[@]}"; do printf 'ENV %q\n' "$e"; done
+    for e in "${CMD[@]}"; do printf 'ARG %q\n' "$e"; done
+    exit 0
+  fi
+  [ "$eng" = "fn" ] && [ "$(preread_mode)" = on ] && { preread & }
+  exec env "${CMD_ENV[@]}" "${CMD[@]}"
+}
+
+cmd_version(){ echo "$VERSION_LINE"; }
+
+cmd_list(){
+  echo "$VERSION_LINE"; echo "supported models:"; local i
+  for i in "${PROFILE_IDS[@]}"; do
+    printf '  %-18s %-44s %s B  sha256 %s  default ctx %s  engine %s\n' \
+      "${P_NAME[$i]}" "${P_FILE[$i]}" "${P_BYTES[$i]}" "${P_SHA[$i]}" "${P_CTX[$i]}" "${P_ENGINE[$i]}"
+  done
+  printf '35B PLE Q8_0:          %s  %s B  sha256 %s  (%s)\n' "$PLE_Q8_FILE" "$PLE_Q8_BYTES" "$PLE_Q8_SHA" "$PLE_Q8_REPO"
+  printf '35B PLE IQ4_NL:        %s  %s B  sha256 %s  (%s)\n' "$PLE_IQ4_FILE" "$PLE_IQ4_BYTES" "$PLE_IQ4_SHA" "$PLE_IQ4_REPO"
+  printf '35B DFlash2 (opt):     %s  %s B  sha256 %s  (%s)\n' "$DF35B_FILE" "$DF35B_BYTES" "$DF35B_SHA" "$DF35B_REPO"
+  printf '35B Vision mmproj:     %s  %s B  sha256 %s  (%s)\n' "$MMPROJ_35B_FILE" "$MMPROJ_35B_BYTES" "$MMPROJ_35B_SHA" "$MMPROJ_35B_REPO"
+  printf 'Inkling2 DFlash2:      %s  %s B  sha256 %s  (%s)\n' "$INK_DF2_FILE" "$INK_DF2_BYTES" "$INK_DF2_SHA" "$INK_DF2_REPO"
+  printf 'Inkling2 DSpark:       %s  %s B  sha256 %s  (%s)\n' "$INK_DSP_FILE" "$INK_DSP_BYTES" "$INK_DSP_SHA" "$INK_DSP_REPO"
+  printf 'Inkling2 Vision:       %s  %s B  sha256 %s  (%s)\n' "$MMPROJ_INK_FILE" "$MMPROJ_INK_BYTES" "$MMPROJ_INK_SHA" "$MMPROJ_INK_REPO"
+  printf 'FN2 shared draft head: %s  %s B  sha256 %s  (%s)\n' "$HEAD2_FILE" "$HEAD2_BYTES" "$HEAD2_SHA" "$HEAD2_REPO"
+  printf 'FN 1.0 draft head:     %s  %s B  sha256 %s  (%s, revision %s)\n' "$HEAD_FILE" "$HEAD_BYTES" "$HEAD_SHA" "$HEAD_REPO" "$HEAD_REV"
+  printf '27B draft head:        built into model file (plus engine fast vocabulary)\n'
+}
+
+cmd_verify(){
+  echo "$VERSION_LINE"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --model-tier) shift; [ $# -gt 0 ] || { say "--model-tier requires q4|q5|q6|q8|nvfp4|q3"; exit 2; }; export PAOAI_TIER=$1;;
+      --model-tier=*) export PAOAI_TIER=${1#--model-tier=};;
+    esac
+    shift
+  done
+  pick_model; local s f want_s
+  say "checking the full sha256 of ${MODEL_FILE#"$M"/} (${P_BYTES[$MODEL_ID]} B; takes a minute)"
+  s=$(sha256sum -- "$MODEL_FILE" | cut -c1-64)
+  [ "$s" = "${P_SHA[$MODEL_ID]}" ] && echo "OK   ${MODEL_FILE#"$M"/} sha256 $s" || { echo "BAD  ${MODEL_FILE#"$M"/} sha256 $s (want ${P_SHA[$MODEL_ID]}): download it again: $(hf_model_line "$MODEL_ID")"; exit 2; }
+  if [ "${P_ENGINE[$MODEL_ID]}" = "35b" ]; then
+    find_ple_35b
+    local saw_p=0
+    for f in "$M/$PLE_Q8_FILE" "$M/$PLE_IQ4_FILE"; do
+      [ -f "$f" ] || continue
+      saw_p=1
+      s=$(sha256sum -- "$f" | cut -c1-64)
+      [ "${f##*/}" = "$PLE_Q8_FILE" ] && want_s=$PLE_Q8_SHA || want_s=$PLE_IQ4_SHA
+      [ "$s" = "$want_s" ] && echo "OK   ${f#"$M"/} sha256 $s" || { echo "BAD  ${f#"$M"/} sha256 $s (want $want_s)"; exit 3; }
+    done
+    [ "$saw_p" = "1" ] || { echo "BAD  no 35B PLE shard found"; exit 3; }
+    for f in "$M/$DF35B_FILE" "$M/MTP/$DF35B_FILE"; do
+      [ -f "$f" ] || continue
+      s=$(sha256sum -- "$f" | cut -c1-64)
+      [ "$s" = "$DF35B_SHA" ] && echo "OK   ${f#"$M"/} sha256 $s" || { echo "BAD  ${f#"$M"/} sha256 $s (want $DF35B_SHA)"; exit 3; }
+    done
+    find_mmproj_35b
+    if [ -n "$MMPROJ" ]; then
+      s=$(sha256sum -- "$MMPROJ" | cut -c1-64)
+      [ "$s" = "$MMPROJ_35B_SHA" ] && echo "OK   ${MMPROJ#"$M"/} sha256 $s" || { echo "BAD  ${MMPROJ#"$M"/} sha256 $s (want $MMPROJ_35B_SHA)"; exit 3; }
+    fi
+  elif [ "${P_ENGINE[$MODEL_ID]}" = "inkling2" ]; then
+    for f in "$M/$INK_DF2_FILE" "$M/$INK_DSP_FILE" "$M/$MMPROJ_INK_FILE"; do
+      [ -f "$f" ] || continue
+      s=$(sha256sum -- "$f" | cut -c1-64)
+      case ${f##*/} in
+        "$INK_DF2_FILE") want_s=$INK_DF2_SHA;;
+        "$INK_DSP_FILE") want_s=$INK_DSP_SHA;;
+        "$MMPROJ_INK_FILE") want_s=$MMPROJ_INK_SHA;;
+      esac
+      [ "$s" = "$want_s" ] && echo "OK   ${f#"$M"/} sha256 $s" || { echo "BAD  ${f#"$M"/} sha256 $s (want $want_s)"; exit 3; }
+    done
+  elif [ "${P_ENGINE[$MODEL_ID]}" = "fn" ]; then
+    find_head_fn; [ -n "$HEAD" ] && echo "OK   ${HEAD#"$M"/} sha256 $HEAD_SHA"
+  elif [ "${P_ENGINE[$MODEL_ID]}" = "fn2" ]; then
+    find_head_fn2; [ -n "$HEAD" ] && echo "OK   ${HEAD#"$M"/} sha256 $(sha256sum -- "$HEAD" | cut -c1-64)"
+  fi
+  return 0
+}
+
+cmd_doctor(){
+  echo "$VERSION_LINE"; local fails=0 k g n gtt lim f saw_fn=0 saw_fn2=0 saw_35b=0 saw_ink=0 s
+  r(){ printf '%-5s %s\n' "$1" "$2"; [ "$1" = FAIL ] && fails=$((fails+1)); return 0; }
+  k=$(uname -r)
+  [ "$k" = "$TESTED_KERNEL_FN" ] || [ "$k" = "$TESTED_KERNEL_27B" ] || [ "$k" = "$TESTED_KERNEL_FN2" ] || [ "$k" = "$TESTED_KERNEL_35B" ] || [ "$k" = "$TESTED_KERNEL_INK" ] && r PASS "kernel $k (the tested kernel)" || r WARN "kernel $k (tested: $TESTED_KERNEL_35B; others may work)"
+  if [ -e /dev/kfd ]; then [ -r /dev/kfd ] && [ -w /dev/kfd ] && r PASS "/dev/kfd can be opened" || r FAIL "/dev/kfd: permission denied (sudo usermod -aG render,video \$USER, then log out and in; podman: --group-add keep-groups)"
+  else r FAIL "/dev/kfd missing (podman: --device /dev/kfd)"; fi
+  n=0; for f in /dev/dri/renderD*; do [ -e "$f" ] && [ -r "$f" ] && [ -w "$f" ] && n=$((n+1)); done
+  [ $n -ge 1 ] && r PASS "GPU render node can be opened ($n)" || r FAIL "no usable /dev/dri/renderD* (podman: --device /dev/dri)"
+  g=$(grep -l -s '^gfx_target_version 110501$' /sys/class/kfd/kfd/topology/nodes/*/properties | head -1)
+  [ -n "$g" ] && r PASS "gfx1151 GPU found (${g%/properties})" || r FAIL "no gfx1151 GPU in /sys/class/kfd (this engine is built for Strix Halo, gfx1151)"
+  gtt=$(cat /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null | sort -n | tail -1)
+  if [ -n "$gtt" ]; then
+    [ "$gtt" -ge $(( 28 * 1073741824 )) ] && r PASS "GPU memory (GTT) $(( gtt / 1073741824 )) GiB" \
+      || r WARN "GPU memory (GTT) $(( gtt / 1073741824 )) GiB (configure ttm.pages_limit for your RAM size, e.g. 32505856 for 128 GB / 14680064 for 64 GB / 7340032 for 32 GB)"
+  else r WARN "GPU memory (GTT) size not readable"; fi
+
+  lim=$(ulimit -l 2>/dev/null || true)
+  npu_ready_27b
+  if [ "$NPU_ACTIVE" = "1" ]; then
+    r PASS "Strix Halo NPU ready (/dev/accel/accel0, iommu=pt, memlock=$lim)"
+  else
+    r WARN "NPU prompt acceleration off ($NPU_REASON; 35B & Inkling-2-Mini default to GPU-only; 27B & FN-Q4-2.0 fall back cleanly)"
+  fi
+
+  n=0; shopt -s nullglob
+  for f in "$M"/*.gguf; do
+    id=$(profile_of "$f")
+    [ -n "$id" ] && { n=$((n+1)); [ "${P_ENGINE[$id]}" = "fn" ] && saw_fn=1; [ "${P_ENGINE[$id]}" = "fn2" ] && saw_fn2=1; [ "${P_ENGINE[$id]}" = "35b" ] && saw_35b=1; [ "${P_ENGINE[$id]}" = "inkling2" ] && saw_ink=1; r PASS "model ${f#"$M"/} = ${P_NAME[$id]} (engine ${P_ENGINE[$id]})"; }
+  done
+  shopt -u nullglob
+  [ $n -ge 1 ] || r WARN "no supported model in $M yet"
+
+  if [ "$saw_35b" = "1" ]; then
+    local ple_ok=0
+    if [ -f "$M/$PLE_Q8_FILE" ] && [ "$(stat -L -c %s -- "$M/$PLE_Q8_FILE")" = "$PLE_Q8_BYTES" ] && [ "$(fp16 "$M/$PLE_Q8_FILE")" = "$PLE_Q8_FP" ]; then
+      r PASS "35B PLE Q8_0 shard $PLE_Q8_FILE = verified"; ple_ok=1
+    fi
+    if [ -f "$M/$PLE_IQ4_FILE" ] && [ "$(stat -L -c %s -- "$M/$PLE_IQ4_FILE")" = "$PLE_IQ4_BYTES" ] && [ "$(fp16 "$M/$PLE_IQ4_FILE")" = "$PLE_IQ4_FP" ]; then
+      r PASS "35B PLE IQ4_NL shard $PLE_IQ4_FILE = verified"; ple_ok=1
+    fi
+    [ "$ple_ok" = "1" ] || r FAIL "35B requires at least one verified PLE shard ($PLE_Q8_FILE or $PLE_IQ4_FILE) in $M"
+    find_df2_35b
+    if [ -n "$DF35B" ]; then
+      r PASS "35B optional DFlash2 drafter ${DF35B#"$M"/} = verified (enable via -e PAOAI_DRAFTER=dflash)"
+    elif [ -f "$M/$DF35B_FILE" ] || [ -f "$M/MTP/$DF35B_FILE" ]; then
+      r FAIL "35B DFlash2 file $DF35B_FILE differs from tested file: $(hf_df35b_line)"
+    else
+      r PASS "35B built-in 1207 MTP drafter ready (zero sidecar; optional $DF35B_FILE not present)"
+    fi
+    find_mmproj_35b
+    if [ -n "$MMPROJ" ]; then r PASS "35B vision mmproj ${MMPROJ#"$M"/} = verified"
+    else r WARN "35B vision mmproj-F16.gguf not present (text/code serving works; vision disabled)"; fi
+  fi
+
+  if [ "$saw_ink" = "1" ]; then
+    local d_ok=0
+    if [ -f "$M/$INK_DF2_FILE" ] && [ "$(stat -L -c %s -- "$M/$INK_DF2_FILE")" = "$INK_DF2_BYTES" ] && [ "$(fp16 "$M/$INK_DF2_FILE")" = "$INK_DF2_FP" ]; then
+      r PASS "Inkling2 DFlash2 drafter $INK_DF2_FILE = verified"; d_ok=1
+    fi
+    if [ -f "$M/$INK_DSP_FILE" ] && [ "$(stat -L -c %s -- "$M/$INK_DSP_FILE")" = "$INK_DSP_BYTES" ] && [ "$(fp16 "$M/$INK_DSP_FILE")" = "$INK_DSP_FP" ]; then
+      r PASS "Inkling2 DSpark drafter $INK_DSP_FILE = verified"; d_ok=1
+    fi
+    [ "$d_ok" = "1" ] || r WARN "no Inkling2 drafter in $M (serving works bare; download $INK_DF2_FILE for faster writing)"
+    find_mmproj_inkling2
+    if [ -n "$MMPROJ" ]; then r PASS "Inkling2 vision mmproj ${MMPROJ#"$M"/} = verified"
+    else r WARN "Inkling2 vision $MMPROJ_INK_FILE not present (text/code serving works; vision disabled)"; fi
+  fi
+
+  if [ "$saw_fn" = "1" ]; then
+    HEAD=""; for f in "$M/$HEAD_FILE" "$M/$HEAD_PATH"; do [ -f "$f" ] && { HEAD=$f; break; }; done
+    if [ -z "$HEAD" ]; then r WARN "FN 1.0 draft head not found (serving works without it, writing is slower)"
+    elif [ "$(stat -L -c %s -- "$HEAD")" = "$HEAD_BYTES" ] && [ "$(sha256sum -- "$HEAD" | cut -c1-64)" = "$HEAD_SHA" ]; then r PASS "FN 1.0 draft head ${HEAD#"$M"/} = the tested file"
+    else r FAIL "FN 1.0 draft head ${HEAD#"$M"/} differs from the tested file: $(hf_head_line)"; fi
+  fi
+
+  if [ "$saw_fn2" = "1" ]; then
+    HEAD=""; for f in "$M/$HEAD2_FILE" "$M/MTP/$HEAD2_FILE" "$M/$HEAD2_ALT_FILE" "$M/MTP/$HEAD2_ALT_FILE"; do [ -f "$f" ] && { HEAD=$f; break; }; done
+    if [ -z "$HEAD" ]; then r WARN "FN2 shared draft head not found (serving works without it, writing is slower)"
+    else
+      s=$(stat -L -c %s -- "$HEAD")
+      if { [ "$s" = "$HEAD2_BYTES" ] && [ "$(sha256sum -- "$HEAD" | cut -c1-64)" = "$HEAD2_SHA" ]; } || \
+         { [ "$s" = "$HEAD2_ALT_BYTES" ] && [ "$(sha256sum -- "$HEAD" | cut -c1-64)" = "$HEAD2_ALT_SHA" ]; }; then
+        r PASS "FN2 shared draft head ${HEAD#"$M"/} = the tested file"
+      else
+        r FAIL "FN2 shared draft head ${HEAD#"$M"/} differs from the tested file: $(hf_head2_line)"
+      fi
+    fi
+  fi
+
+  [ $fails = 0 ] && { echo "doctor: no FAIL"; exit 0; } || { echo "doctor: $fails FAIL"; exit 4; }
+}
+
+c=${1:-serve}; [ $# -gt 0 ] && shift
+case $c in
+  serve) cmd_serve "$@";;
+  doctor) cmd_doctor;;
+  verify) cmd_verify "$@";;
+  version|--version) cmd_version;;
+  list) cmd_list;;
+  *) echo "$VERSION_LINE"; echo "usage: paoai [serve [--dry-run] [--model-tier q4|q5|q6|q8|nvfp4|q3] | doctor | verify [--model-tier q4|q5|q6|q8|nvfp4|q3] | version | list]"; exit 2;;
+esac
