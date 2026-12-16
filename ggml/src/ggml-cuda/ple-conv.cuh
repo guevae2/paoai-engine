@@ -1,0 +1,41 @@
+#pragma once
+#include "common.cuh"
+
+// qwen4exp PLE convolution: concat(history, x^T) -> four dilated taps (CONT of transposed views) x F16 or F32 weight
+// columns -> ADD chain -> SiLU. On a match the concat writes only the columns its tail copies read and one
+// kernel computes the SiLU output straight from the history and x.
+struct ggml_cuda_ple_conv_match {
+    int concat_idx = -1, first_tap_idx = -1, silu_idx = -1;
+    const ggml_tensor * x = nullptr;       // [C, T] F32 contiguous
+    const ggml_tensor * state = nullptr;   // [H, C] F32 contiguous, H = (K-1)*dil
+    const ggml_tensor * concat = nullptr;  // [T+H, C]
+    const ggml_tensor * w = nullptr;       // [K, C] F16 or F32
+    ggml_tensor * out = nullptr;           // SiLU output [C, T]
+    int64_t C = 0, T = 0, H = 0, K = 0, dil = 0, tail_from = 0;
+};
+bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);
+bool ggml_cuda_ple_conv_match_at_tap(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);
+void ggml_cuda_ple_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m);
+void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m);
+
+// PaoAI Phase P13 (Bit 2 & Bit 3): fused PLE gate+norm (15 ops -> 1 kernel) & PLE conv+SiLU+ResAdd3
+struct ggml_cuda_ple_gate_norm_match {
+    int end_idx = -1;
+    const ggml_tensor * key = nullptr;      // [n_embd*hc, T] F32
+    const ggml_tensor * hidden = nullptr;   // [n_embd, hc, T] F32
+    const ggml_tensor * value = nullptr;    // [n_embd, T] F32
+    const ggml_tensor * w_key = nullptr;    // [n_embd, hc] F32
+    const ggml_tensor * w_qry = nullptr;    // [n_embd, hc] F32
+    const ggml_tensor * w_conv = nullptr;   // [n_embd, hc] F32
+    ggml_tensor * gate_out = nullptr;       // [1, hc, T] F32
+    ggml_tensor * gated_out = nullptr;      // [n_embd, hc, T] F32
+    ggml_tensor * norm_out = nullptr;       // [n_embd, hc, T] F32
+    float eps = 1e-6f;
+    float scale = 0.0f;
+    int64_t n_embd = 0, hc = 0, T = 0;
+};
+bool ggml_cuda_ple_gate_norm_match_at(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_gate_norm_match & m);
+void ggml_cuda_op_ple_gate_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_gate_norm_match & m, bool write_gated);
+void ggml_cuda_ple_conv_direct_add3(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m,
+        const ggml_tensor * hidden, const ggml_tensor * gated,
+        const ggml_tensor * value, const ggml_tensor * gate_scalar, ggml_tensor * out_res);
